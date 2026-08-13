@@ -56,6 +56,17 @@ _ADDED_COLUMNS = {
         # so archiving is two timestamps rather than a fourth status value.
         ("done_at", "TEXT"),      # when it last entered done. NULL = not done
         ("archived_at", "TEXT"),  # when it was filed away in Notion
+        # §22. Parked: real work, not urgent. Locally still `todo`, because the
+        # status CHECK cannot be widened under a live database — so this is a
+        # stamp, exactly like archived_at. Set only by `pull`, from the option's
+        # NAME, because it aliases to todo and the status alone cannot tell.
+        ("deferred_at", "TEXT"),
+        # §21. No CHECK on any of these: the vocabulary lives in a file a human
+        # edits, and a CHECK cannot be widened without rebuilding the table.
+        ("area", "TEXT"),
+        ("type", "TEXT"),
+        ("priority", "TEXT"),
+        ("tagged_at", "TEXT"),
     ],
     "episodes": [
         # §17: a note whose tasks were never yours. Muting it stops re-extraction
@@ -65,6 +76,14 @@ _ADDED_COLUMNS = {
 }
 
 
+# Indexes over columns from `_ADDED_COLUMNS`. These CANNOT live in schema.sql:
+# that file is executed first, and on a database predating the column the
+# CREATE INDEX raises "no such column" and takes every later query with it.
+_ADDED_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_commitments_area ON commitments(area, status)",
+)
+
+
 def migrate(conn: sqlite3.Connection) -> None:
     conn.executescript(config.SCHEMA_PATH.read_text())
     for table, columns in _ADDED_COLUMNS.items():
@@ -72,6 +91,8 @@ def migrate(conn: sqlite3.Connection) -> None:
         for name, spec in columns:
             if name not in have:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {spec}")
+    for statement in _ADDED_INDEXES:
+        conn.execute(statement)
     _backfill_log(conn)
     _backfill_done_at(conn)
 
@@ -303,14 +324,24 @@ def open_commitments_for_owner(conn: sqlite3.Connection, owner_norm: str) -> lis
     ).fetchall()
 
 
+def _clean_tags(c) -> dict[str, str | None]:
+    """The three tag axes off a caller's dict, each through the vocabulary gate."""
+    from . import tags as tags_mod
+
+    return tags_mod.read(c)
+
+
 def insert_commitment(conn: sqlite3.Connection, c: dict) -> int:
     ts = now()
+    # Already through `tags.normalise` in extract.validate; read defensively
+    # anyway, because a caller building a row by hand is the case that bites.
+    tag = _clean_tags(c)
     cur = conn.execute(
         """INSERT INTO commitments
              (episode_id, event_id, task, task_norm, direction, owner, owner_norm,
               due_date, quote, speaker, status, mention_count, mentions,
-              created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'todo', 1, ?, ?, ?)""",
+              area, type, priority, tagged_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'todo', 1, ?, ?, ?, ?, ?, ?, ?)""",
         (
             c["episode_id"],
             c.get("event_id"),
@@ -323,6 +354,10 @@ def insert_commitment(conn: sqlite3.Connection, c: dict) -> int:
             c["quote"],
             c.get("speaker"),
             json.dumps([c["occurred_at"]]),
+            tag["area"],
+            tag["type"],
+            tag["priority"],
+            ts if any(tag.values()) else None,
             ts,
             ts,
         ),
@@ -397,7 +432,8 @@ def get_commitment(conn: sqlite3.Connection, commitment_id: int) -> sqlite3.Row 
 
 
 # Fields a person may edit, and how to normalise each one.
-EDITABLE_FIELDS = ("task", "direction", "owner", "due_date", "quote", "speaker")
+EDITABLE_FIELDS = ("task", "direction", "owner", "due_date", "quote", "speaker",
+                   "area", "type", "priority")
 
 
 def update_commitment(conn: sqlite3.Connection, commitment_id: int, fields: dict,
@@ -408,6 +444,7 @@ def update_commitment(conn: sqlite3.Connection, commitment_id: int, fields: dict
     refresh passes False when it is the one doing the writing.
     """
     from . import dedup
+    from . import tags as tags_mod
 
     row = get_commitment(conn, commitment_id)
     if row is None:
@@ -439,6 +476,15 @@ def update_commitment(conn: sqlite3.Connection, commitment_id: int, fields: dict
     if "due_date" in updates and not updates["due_date"]:
         updates["due_date"] = None
 
+    # §21: a tag is only ever stored after `tags.normalise` has seen it, whoever
+    # the caller is. An empty string clears the axis on purpose — that is how the
+    # board's "no tag" option and a correction back to untagged both arrive.
+    touched_tags = [k for k in tags_mod.AXES if k in updates]
+    if touched_tags:
+        for axis in touched_tags:
+            updates[axis] = tags_mod.normalise(axis, updates[axis])
+        updates["tagged_at"] = now()
+
     if mark_edited:
         updates["edited"] = 1
     updates["updated_at"] = now()
@@ -465,12 +511,14 @@ def insert_manual_commitment(conn: sqlite3.Connection, c: dict) -> int:
     showing an empty quote.
     """
     ts = now()
+    tag = _clean_tags(c)
     cur = conn.execute(
         """INSERT INTO commitments
              (episode_id, event_id, task, task_norm, direction, owner, owner_norm,
               due_date, quote, speaker, status, mention_count, mentions,
-              origin, edited, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', NULL, ?, 1, ?, 'manual', 0, ?, ?)""",
+              origin, edited, area, type, priority, tagged_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', NULL, ?, 1, ?, 'manual', 0,
+                   ?, ?, ?, ?, ?, ?)""",
         (
             c["episode_id"],
             c.get("event_id"),
@@ -482,11 +530,73 @@ def insert_manual_commitment(conn: sqlite3.Connection, c: dict) -> int:
             c.get("due_date"),
             c.get("status", "todo"),
             json.dumps([c["occurred_at"]]) if c.get("occurred_at") else json.dumps([]),
+            tag["area"],
+            tag["type"],
+            tag["priority"],
+            ts if any(tag.values()) else None,
             ts,
             ts,
         ),
     )
     return int(cur.lastrowid)
+
+
+# --- tags (§21) -------------------------------------------------------------
+
+
+def set_tags(conn: sqlite3.Connection, commitment_id: int,
+             values: dict, *, mark_edited: bool = False) -> bool:
+    """Write the tag axes the caller sent, and only those.
+
+    `mark_edited` defaults to **False**, unlike `update_commitment`: the backfill
+    and extraction are both machines deciding a tag, and flagging the row as
+    human-edited would stop re-extraction ever refreshing its wording again. The
+    board passes True, because there a person really did decide.
+    """
+    from . import tags as tags_mod
+
+    sent = {axis: values[axis] for axis in tags_mod.AXES if axis in values}
+    if not sent:
+        return False
+    return update_commitment(conn, commitment_id, sent, mark_edited=mark_edited)
+
+
+def commitments_needing_tags(conn: sqlite3.Connection, *,
+                             include_done: bool = False) -> list[sqlite3.Row]:
+    """Rows nothing has decided tags for yet, newest last.
+
+    Keyed on `tagged_at IS NULL` rather than on the columns being empty, so a row
+    deliberately left untagged is not re-asked on every run — "the model looked
+    and chose nothing" is an answer, and re-spending a call on it every backfill
+    would make the command cost money to do nothing.
+    """
+    clause = "" if include_done else " AND c.status != 'done'"
+    return conn.execute(
+        f"""SELECT c.id, c.task, c.quote, c.owner, c.direction, c.due_date,
+                   c.area, c.type, c.priority, e.title AS meeting, e.kind
+              FROM commitments c JOIN episodes e ON e.id = c.episode_id
+             WHERE c.tagged_at IS NULL{clause}
+          ORDER BY c.id"""
+    ).fetchall()
+
+
+def tag_counts(conn: sqlite3.Connection, axis: str) -> list[tuple[str, int]]:
+    """How many open commitments sit under each value of one axis.
+
+    `axis` is interpolated, so it is checked against the vocabulary's own axis
+    names first — it reaches a query, and a caller-supplied column name is how
+    an injection gets in.
+    """
+    from . import tags as tags_mod
+
+    if axis not in tags_mod.AXES:
+        raise ValueError(f"not a tag axis: {axis!r}")
+    rows = conn.execute(
+        f"""SELECT COALESCE({axis}, '') AS value, COUNT(*) AS n
+              FROM commitments WHERE status != 'done'
+          GROUP BY value ORDER BY n DESC, value"""
+    ).fetchall()
+    return [(r["value"], int(r["n"])) for r in rows]
 
 
 def set_status(conn: sqlite3.Connection, commitment_id: int, status: str) -> bool:
@@ -551,6 +661,24 @@ def mark_archived(conn: sqlite3.Connection, commitment_id: int,
                  (at or now(), commitment_id))
 
 
+def set_deferred(conn: sqlite3.Connection, commitment_id: int,
+                 when: str | None = None) -> None:
+    """Park a commitment (§22). Idempotent: an existing stamp is not restarted."""
+    conn.execute(
+        """UPDATE commitments SET deferred_at = COALESCE(deferred_at, ?),
+                                  updated_at = ? WHERE id = ?""",
+        (when or now(), now(), commitment_id),
+    )
+
+
+def clear_deferred(conn: sqlite3.Connection, commitment_id: int) -> None:
+    """Dragged back out of the parked column, so it is ordinary open work again."""
+    conn.execute(
+        "UPDATE commitments SET deferred_at = NULL, updated_at = ? WHERE id = ?",
+        (now(), commitment_id),
+    )
+
+
 def clear_archived(conn: sqlite3.Connection, commitment_id: int) -> None:
     """You dragged it back out of Archive. Restart the clock.
 
@@ -608,6 +736,25 @@ def clear_push_state(conn: sqlite3.Connection) -> int:
     return cur.rowcount
 
 
+# --- connector state --------------------------------------------------------
+
+
+def get_state(conn: sqlite3.Connection, name: str, default: str | None = None) -> str | None:
+    """Where a polling connector left off. See `connector_state` in schema.sql."""
+    row = conn.execute("SELECT value FROM connector_state WHERE name = ?",
+                       (name,)).fetchone()
+    return row["value"] if row else default
+
+
+def set_state(conn: sqlite3.Connection, name: str, value: str) -> None:
+    conn.execute(
+        """INSERT INTO connector_state (name, value, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(name) DO UPDATE SET value = excluded.value,
+                                           updated_at = excluded.updated_at""",
+        (name, str(value), now()),
+    )
+
+
 def record_drop(conn: sqlite3.Connection, episode_id: int, reason: str, payload: dict) -> None:
     conn.execute(
         """INSERT INTO extraction_drops (episode_id, reason, payload, created_at)
@@ -653,6 +800,11 @@ SELECT c.id,
        c.mentions,
        c.origin,
        c.edited,
+       c.area,
+       c.type,
+       c.priority,
+       c.tagged_at,
+       c.deferred_at,
        c.external_id,
        c.external_url,
        c.pushed_at,
@@ -821,15 +973,26 @@ def board_summary(conn: sqlite3.Connection, today: str | None = None) -> dict:
     stamp = today or date.today().isoformat()
     row = conn.execute(
         """SELECT COUNT(*)                    AS total,
-                  SUM(status = 'todo')        AS todo,
+                  -- §22: parked work is deliberately NOT counted as to do. The
+                  -- point of the bucket is that it stops inflating the number you
+                  -- look at to decide what to do next; counting it here would
+                  -- undo the feature while appearing to support it.
+                  SUM(status = 'todo'
+                      AND deferred_at IS NULL) AS todo,
                   SUM(status = 'doing')       AS doing,
                   SUM(status = 'done')        AS done,
+                  SUM(deferred_at IS NOT NULL
+                      AND status <> 'done')   AS deferred,
                   SUM(direction = 'mine')     AS mine,
                   SUM(direction = 'theirs')   AS theirs,
                   SUM(external_id IS NOT NULL) AS pushed,
                   SUM(archived_at IS NOT NULL) AS archived,
+                  -- Parked work cannot be overdue: a date on something you
+                  -- explicitly decided to do "whenever" is not a deadline, and
+                  -- turning it red every morning is how a bucket gets ignored.
                   SUM(due_date IS NOT NULL AND due_date < ?
-                      AND status <> 'done')   AS overdue
+                      AND status <> 'done'
+                      AND deferred_at IS NULL) AS overdue
              FROM commitments""",
         (stamp,),
     ).fetchone()
@@ -840,7 +1003,7 @@ def board_summary(conn: sqlite3.Connection, today: str | None = None) -> dict:
 
     out = {key: int(row[key] or 0) for key in
            ("total", "todo", "doing", "done", "mine", "theirs", "pushed",
-            "archived", "overdue")}
+            "archived", "deferred", "overdue")}
     out["notes"] = int(episodes_row["notes"] or 0)
     out["last_extracted"] = episodes_row["last_extracted"]
     return out

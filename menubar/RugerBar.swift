@@ -74,6 +74,9 @@ struct Snapshot {
     var stale = true
     var serving = false
     var url = "http://127.0.0.1:8765"
+    /// Empty when no Notion database is configured, which is what hides the
+    /// button. A link to nowhere is worse than no link.
+    var notion = ""
 
     /// `pkm status --json` is the single source for all of this.
     static func parse(_ json: String) -> Snapshot? {
@@ -93,6 +96,7 @@ struct Snapshot {
         snap.stale = (tick["stale"] as? Bool) ?? true
         snap.serving = (root["serving"] as? Bool) ?? false
         snap.url = (root["url"] as? String) ?? snap.url
+        snap.notion = (root["notion"] as? String) ?? ""
         return snap
     }
 
@@ -181,6 +185,14 @@ private enum Metric {
     static let pad: CGFloat = 16
     static let gap: CGFloat = 10
     static let boxHeight: CGFloat = 104
+    /// The action row. These were 11.5pt borderless text in `secondaryLabelColor`,
+    /// which read as a line of disabled grey words rather than as things you can
+    /// press — you had to already know they were buttons. Bordered, at the system
+    /// control font, they get a resting fill, a real hover and a focus ring for
+    /// free, and AppKit keeps them legible in both appearances without a second
+    /// colour table to maintain.
+    static let actionFont: CGFloat = 11.5
+    static let actionGap: CGFloat = 8
 }
 
 final class CaptureViewController: NSViewController {
@@ -190,18 +202,53 @@ final class CaptureViewController: NSViewController {
     private let countLine = NSTextField(labelWithString: "")
     private let overdueTag = NSTextField(labelWithString: "")
     private let boardButton = NSButton()
+    private let notionButton = NSButton()
     private var snapshot = Snapshot()
 
     var onCaptured: (() -> Void)?
 
     /// A quiet text button: the panel has one loud control and everything else
     /// stays out of the way.
-    private func quietButton(_ title: String, _ action: Selector) -> NSButton {
+    /// A real button: bordered, hit-testable at its full bezel, and legible.
+    ///
+    /// `symbol` is an SF Symbol name. An icon beside the words is what makes the
+    /// row scannable at a glance instead of read left to right, and SF Symbols
+    /// inherit the control's tint so there is no second colour to keep in step —
+    /// the same reason the board uses inline SVG rather than emoji.
+    /// Apply `actionButton`'s look to a button that already exists, because
+    /// `boardButton` and `notionButton` are properties the refresh path re-hides.
+    private func style(_ b: NSButton, _ title: String, symbol: String,
+                       action: Selector) {
+        let made = actionButton(title, symbol: symbol, action)
+        b.title = made.title
+        b.bezelStyle = made.bezelStyle
+        b.isBordered = made.isBordered
+        b.controlSize = made.controlSize
+        b.font = made.font
+        b.image = made.image
+        b.imagePosition = made.imagePosition
+        b.imageHugsTitle = made.imageHugsTitle
+        b.target = self
+        b.action = action
+    }
+
+    private func actionButton(_ title: String, symbol: String, _ action: Selector,
+                              destructive: Bool = false) -> NSButton {
         let b = NSButton(title: title, target: self, action: action)
-        b.bezelStyle = .inline
-        b.isBordered = false
-        b.font = .systemFont(ofSize: 11.5)
-        b.contentTintColor = .secondaryLabelColor
+        b.bezelStyle = .rounded
+        b.isBordered = true
+        b.controlSize = .small
+        b.font = .systemFont(ofSize: Metric.actionFont, weight: .medium)
+        if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: title) {
+            image.isTemplate = true
+            b.image = image
+            b.imagePosition = .imageLeading
+            b.imageHugsTitle = true
+        }
+        // Quit keeps a border like the rest — it is still a button — but takes the
+        // secondary label colour so the row has one obvious least-likely action.
+        // Tinting it red would make the most destructive thing the most eye-catching.
+        if destructive { b.contentTintColor = .secondaryLabelColor }
         return b
     }
 
@@ -285,23 +332,24 @@ final class CaptureViewController: NSViewController {
         statusRow.alignment = .centerY
         statusRow.spacing = 6
 
-        boardButton.title = "Open board"
-        boardButton.bezelStyle = .inline
-        boardButton.isBordered = false
-        boardButton.font = .systemFont(ofSize: 11.5)
-        boardButton.contentTintColor = .secondaryLabelColor
-        boardButton.target = self
-        boardButton.action = #selector(openBoard)
+        style(boardButton, "Board", symbol: "list.bullet.rectangle",
+              action: #selector(openBoard))
+        // A bare arrow, not `arrow.up.forward.square`: boxed in at this size the
+        // glyph's triangle fills the frame and reads as a play button. Same class
+        // of mistake as the stroked gear that read as a sun on the board.
+        style(notionButton, "Notion", symbol: "arrow.up.right",
+              action: #selector(openNotion))
 
         let actions = NSStackView(views: [
             boardButton,
-            quietButton("Run a tick", #selector(runTick)),
+            notionButton,
+            actionButton("Tick", symbol: "arrow.clockwise", #selector(runTick)),
             NSView(),
-            quietButton("Quit", #selector(quit)),
+            actionButton("Quit", symbol: "power", #selector(quit), destructive: true),
         ])
         actions.orientation = .horizontal
         actions.alignment = .centerY
-        actions.spacing = 12
+        actions.spacing = Metric.actionGap
 
         let divider = NSBox()
         divider.boxType = .separator
@@ -358,6 +406,7 @@ final class CaptureViewController: NSViewController {
         overdueTag.stringValue = snap.overdue > 0 ? "\(snap.overdue) overdue" : ""
         // A dead link is worse than no link — the same rule the log follows.
         boardButton.isHidden = !snap.serving
+        notionButton.isHidden = snap.notion.isEmpty
     }
 
     func focusBox() {
@@ -381,6 +430,15 @@ final class CaptureViewController: NSViewController {
 
     @objc private func openBoard() {
         if let url = URL(string: snapshot.url) { NSWorkspace.shared.open(url) }
+    }
+
+    /// Straight to where the list is worked (D9). Notion's own app claims the
+    /// URL scheme when it is installed, so this opens the app rather than a tab
+    /// without needing to know whether it is there.
+    @objc private func openNotion() {
+        guard !snapshot.notion.isEmpty,
+              let url = URL(string: snapshot.notion) else { return }
+        NSWorkspace.shared.open(url)
     }
 
     private func capture() {
@@ -540,6 +598,11 @@ func renderSnapshot(to path: String, light: Bool, stale: Bool) {
     snap.tickAge = stale ? 7200 : 140
     snap.stale = stale
     snap.serving = true
+    // A configured board, or the Notion button hides itself and the snapshot
+    // shows a layout that cannot be checked. The harness exists to render the
+    // panel as someone actually sees it, so it has to populate what the panel
+    // draws conditionally.
+    snap.notion = "https://www.notion.so/0000"
     controller.apply(snap)
 
     // A popover supplies its own material, so the panel itself is transparent.

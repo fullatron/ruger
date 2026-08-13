@@ -1,9 +1,10 @@
 #!/bin/sh
 # Install the launchd agents for the current checkout:
 #
-#     ai.ruger.wispr    Wispr Flow -> inbox -> board -> Notion, every 300s
-#     ai.ruger.board    serves the board at 127.0.0.1:8765, kept alive
-#     ai.ruger.menubar  the menu bar app, if it has been built
+#     ai.ruger.wispr     Wispr Flow -> inbox -> board -> Notion, every 300s
+#     ai.ruger.board     serves the board at 127.0.0.1:8765, kept alive
+#     ai.ruger.menubar   the menu bar app, if it has been built
+#     ai.ruger.telegram  captures from your phone, if a bot is configured
 #
 #     sh scripts/install-agents.sh            # install (or reinstall)
 #     sh scripts/install-agents.sh --remove   # stop and remove them
@@ -23,7 +24,7 @@ AGENTS="$HOME/Library/LaunchAgents"
 DOMAIN="gui/$(id -u)"
 # Every label this script has ever installed. Used for bootout and --remove, so a
 # menu bar agent still gets cleaned up after its binary has been deleted.
-ALL_LABELS="ai.ruger.wispr ai.ruger.board ai.ruger.menubar"
+ALL_LABELS="ai.ruger.wispr ai.ruger.board ai.ruger.menubar ai.ruger.telegram"
 
 # What to install now. The menu bar app is optional — everything works without it
 # — so it goes in only once it has actually been built.
@@ -33,6 +34,18 @@ if [ -x "$REPO/build/RugerBar" ]; then
 elif [ "$1" != "--remove" ]; then
   echo "note: build/RugerBar is not built, so the menu bar app is being skipped"
   echo "      run: sh scripts/build-menubar.sh"
+fi
+
+# Telegram goes in only once there is a bot AND somebody allowed to use it. It
+# is a KeepAlive agent: installing it unconfigured would respawn a failing
+# process every 30 seconds and fill the log with the same line forever.
+if [ "$1" != "--remove" ]; then
+  if "$REPO/.venv/bin/python" -c 'import sys; from pkm import config; sys.exit(0 if config.TELEGRAM_TOKEN and config.TELEGRAM_CHATS else 1)' 2>/dev/null; then
+    LABELS="$LABELS ai.ruger.telegram"
+  else
+    echo "note: no Telegram bot configured, so phone capture is being skipped"
+    echo "      set PKM_TELEGRAM_TOKEN in .env, then: .venv/bin/python -m pkm telegram --whoami"
+  fi
 fi
 
 if [ ! -x "$REPO/.venv/bin/python" ]; then
@@ -67,7 +80,7 @@ done
 
 echo
 echo "repo:   $REPO"
-echo "logs:   $HOME/.pkm/logs/{wispr,board}.log"
+echo "logs:   $HOME/.pkm/logs/{wispr,board,telegram}.log"
 echo
 echo "check:  launchctl print $DOMAIN/ai.ruger.wispr | grep -E 'runs|last exit'"
 echo "board:  $("$REPO/.venv/bin/python" -c 'from pkm import status; print(status.url_for())')"

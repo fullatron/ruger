@@ -18,7 +18,10 @@ EDITABLE = ("PKM_PROVIDER", "PKM_BASE_URL", "PKM_API_KEY", "PKM_MODEL",
             "PKM_CONTEXT_LENGTH", "PKM_ME",
             "PKM_NOTION_TOKEN", "PKM_NOTION_DB", "PKM_NOTION_PARENT")
 
-SECRET_KEYS = {"PKM_API_KEY", "PKM_NOTION_TOKEN"}
+# Never returned by the config API, never logged. `PKM_TELEGRAM_TOKEN` is not in
+# EDITABLE — there is no UI for it — but it is still a secret in the same .env,
+# and anything that redacts by this set has to cover it.
+SECRET_KEYS = {"PKM_API_KEY", "PKM_NOTION_TOKEN", "PKM_TELEGRAM_TOKEN"}
 
 
 def read_env_file(path: Path | None = None) -> dict[str, str]:
@@ -94,6 +97,9 @@ def current(include_secret: bool = False) -> dict:
         "notion_token_set": bool(config.NOTION_TOKEN),
         "notion_token_masked": config.redact(config.NOTION_TOKEN),
         "notion_db": config.NOTION_DB or "",
+        # The link the sidebar button uses. Sent alongside the id rather than
+        # built in the page, so the board and the menu bar agree on one URL shape.
+        "notion_url": config.notion_url(),
         "notion_parent": config.NOTION_PARENT or "",
         "env_file": str(config.ENV_FILE),
         "env_file_exists": config.ENV_FILE.exists(),

@@ -1,0 +1,67 @@
+#!/bin/sh
+# Refuse to commit a credential.
+#
+# Installed by `sh scripts/install-hooks.sh`, which points core.hooksPath here so
+# the hook is version-controlled and survives a fresh clone. A hook that lives in
+# .git/hooks is a hook exactly one machine has.
+#
+# It scans the STAGED CONTENT, not the working tree: what is about to be recorded
+# is the only thing that matters, and a secret you have already unstaged is not
+# worth blocking on.
+#
+# This is a backstop, not the protection. The protection is that keys live in the
+# gitignored .env and nothing reads them into a tracked file. A hook catches the
+# accident — a debug print, a pasted token in a comment, a `git add -A` that
+# swept up a scratch file.
+#
+# To get past it deliberately: git commit --no-verify
+
+fail=0
+
+note() {
+  [ "$fail" -eq 0 ] && printf '\n! this commit was blocked because it contains a credential\n\n'
+  fail=1
+  printf '  %s\n' "$1"
+}
+
+# 1. The .env file itself, under any name. It holds every key at once.
+for path in $(git diff --cached --name-only --diff-filter=ACM); do
+  case "$path" in
+    .env|.env.*|*/.env|*/.env.*)
+      [ "${path##*.}" = "example" ] || [ "${path##*.}" = "template" ] || \
+        note "$path is a credentials file. It belongs in .gitignore, not in a commit."
+      ;;
+  esac
+done
+
+# 2. Key shapes, in the staged diff. Each is anchored on its own prefix rather
+#    than on "looks random", because a length-and-entropy rule fires on hashes,
+#    base64 test fixtures and Notion page ids, and a hook that cries wolf is a
+#    hook people learn to pass --no-verify to.
+staged=$(git diff --cached --diff-filter=ACM -U0)
+
+check() {
+  # $1 pattern, $2 what it is
+  hits=$(printf '%s\n' "$staged" | grep -E "^\+" | grep -Ec "$1")
+  [ "$hits" -gt 0 ] && note "$2 ($hits line(s)). Move it to .env and read it through config.py."
+}
+
+check '[0-9]{8,10}:AA[A-Za-z0-9_-]{30,}'  'a Telegram bot token'
+check 'sk-ant-[A-Za-z0-9_-]{20,}'         'an Anthropic API key'
+check '\bntn_[A-Za-z0-9]{40,}'            'a Notion integration token'
+check '\bsecret_[A-Za-z0-9]{40,}'         'a Notion token (the older secret_ form)'
+check '\brc_[a-f0-9]{60,}'                'a Featherless API key'
+check '\bAIza[A-Za-z0-9_-]{35}'           'a Google API key'
+check '\bsk-[A-Za-z0-9]{40,}'             'an OpenAI API key'
+
+# 3. An assignment that hardcodes any of our own secrets in source. Catches the
+#    shape the above misses: a provider we have not met yet, pasted into a file.
+check '(PKM_[A-Z_]*(TOKEN|KEY)|_TOKEN|_API_KEY)[[:space:]]*[=:][[:space:]]*["'"'"']?[A-Za-z0-9_:.-]{25,}' \
+      'a hardcoded token or API key'
+
+if [ "$fail" -ne 0 ]; then
+  printf '\n  If this is a false positive, commit with --no-verify.\n\n'
+  exit 1
+fi
+
+exit 0

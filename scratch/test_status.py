@@ -222,8 +222,26 @@ def main() -> None:
             config.reload()
             up_menu = status.swiftbar(status.snapshot(conn))
             check("so the menu offers the link",
-                  f"Open board | href=http://127.0.0.1:{live_port}" in up_menu, True)
+                  f"href=http://127.0.0.1:{live_port}" in up_menu, True)
             check("and does not offer to start it", "Start board" in up_menu, False)
+
+            print("\n  every action carries an icon, and no status line does:")
+            # SwiftBar cannot draw a button, so the icon column IS the affordance:
+            # it is the only thing separating "you can press this" from "you are
+            # being told this". An action added without one reads as more grey
+            # status text and nobody clicks it.
+            naked, decorated = [], []
+            for line in up_menu.splitlines()[1:]:
+                if line in ("---", "--") or "|" not in line:
+                    continue
+                title, _, params = line.partition("|")
+                acts = any(k in params for k in ("href=", "bash=", "refresh=true"))
+                if acts and "sfimage=" not in params:
+                    naked.append(title.strip())
+                if not acts and "sfimage=" in params:
+                    decorated.append(title.strip())
+            check("no action is missing its icon", naked, [])
+            check("no informational line has borrowed one", decorated, [])
         finally:
             listener.close()
 
@@ -249,8 +267,11 @@ def main() -> None:
         check("fresh is green", status.GREEN in lines[0], True)
         check("title is separated from the menu", lines[1], "---")
         check("says when it last ticked", "last tick 2 min ago" in menu, True)
-        check("board is one click away", f"Open board | href={status.url_for()}" in menu,
-              True)
+        # Title and href asserted apart, so adding a param between them (an icon,
+        # a colour) does not read as the link having gone missing.
+        check("board is one click away",
+              any(li.startswith("Open board |") and f"href={status.url_for()}" in li
+                  for li in lines), True)
         check("a tick can be forced from the menu",
               f"param3=gui/{os.getuid()}/{status.LABEL}" in menu, True)
         check("no terminal window on click", "terminal=false" in menu, True)
@@ -289,12 +310,21 @@ def main() -> None:
             check(f"tick.{key}", isinstance(payload["tick"].get(key), kind), True)
         check("serving", isinstance(payload.get("serving"), bool), True)
         check("url", str(payload.get("url", "")).startswith("http"), True)
+        # The Notion link. Always present as a key, empty when unconfigured —
+        # the Swift reads `?? ""` and hides the button on empty, so a MISSING key
+        # is fine but a renamed one silently removes the button.
+        check("notion is always a string", isinstance(payload.get("notion"), str), True)
+        check("and empty here, since these tests configure no database",
+              payload["notion"], "")
 
         swift = (ROOT / "menubar" / "RugerBar.swift").read_text(encoding="utf-8")
         check("the app reads the same keys it is handed",
               all(f'"{k}"' in swift
-                  for k in ("total", "todo", "overdue", "stale", "serving", "url")),
+                  for k in ("total", "todo", "overdue", "stale", "serving", "url",
+                            "notion")),
               True)
+        check("and hides the Notion button when the string is empty",
+              "notionButton.isHidden = snap.notion.isEmpty" in swift, True)
         # A plain executable has no menu bar, and AppKit routes ⌘V through the
         # Edit menu — without one the box refuses to paste while typing works,
         # which is exactly what happened.

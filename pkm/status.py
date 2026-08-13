@@ -43,6 +43,23 @@ GREEN = "#4dab9a"
 RED = "#eb5757"
 GREY = "#8b8b8b"
 
+# SwiftBar cannot draw a button, so an icon is what makes an item read as
+# something you press rather than something you are being told. The rule that
+# makes it work: **every actionable item carries an `sfimage`, and no
+# informational line does.** The icon column then IS the affordance, and the
+# actions stop looking like more grey status text.
+#
+# Deliberately the same symbols as the menu bar panel's buttons, because they are
+# the same four actions on two surfaces and picking different glyphs would make
+# them read as different features.
+ICON_CAPTURE = "square.and.pencil"
+ICON_BOARD = "list.bullet.rectangle"
+ICON_NOTION = "arrow.up.right"
+ICON_TICK = "arrow.clockwise"
+ICON_LOG = "doc.text"
+ICON_REFRESH = "arrow.triangle.2.circlepath"
+ICON_START = "play.circle"
+
 
 def log_path() -> Path:
     return Path(config.env("PKM_TICK_LOG", "~/.pkm/logs/wispr.log")).expanduser()
@@ -106,6 +123,10 @@ def snapshot(conn: sqlite3.Connection, now: datetime | None = None) -> dict:
         "serving": board_up(),
         "capture": str(capture_script()),
         "url": url_for(),
+        # Empty string when no database is configured, which is what tells the
+        # menu bar and the board to leave the button out. A link to nowhere is
+        # worse than no link, the same reasoning as `board_up()`.
+        "notion": config.notion_url(),
         "db": str(config.DB_PATH),
         "inbox": str(config.INBOX),
     }
@@ -144,6 +165,7 @@ def human(snap: dict) -> str:
     b, lines = snap["board"], []
     lines.append(f"board      {plural(b['total'], 'commitment')} "
                  f"({b['todo']} to do, {b['doing']} doing, {b['done']} done"
+                 + (f", {b['deferred']} someday" if b.get("deferred") else "")
                  + (f", {b['archived']} archived" if b.get("archived") else "")
                  + ")")
     lines.append(f"           {b['mine']} mine, {b['theirs']} theirs"
@@ -179,6 +201,10 @@ def swiftbar(snap: dict) -> str:
 
     out.append(f"{plural(b['total'], 'commitment')} · {b['todo']} to do "
                f"· {b['doing']} doing · {b['done']} done | color={GREY}")
+    # §22. Shown only when the bucket has something in it: a permanent "0 someday"
+    # line is noise, and the whole point of parking work is to stop looking at it.
+    if b.get("deferred"):
+        out.append(f"{b['deferred']} parked for someday | color={GREY}")
     if b["overdue"]:
         out.append(f"{b['overdue']} overdue | color={RED}")
     out.append(f"{b['mine']} mine · {b['theirs']} theirs | color={GREY}")
@@ -188,24 +214,32 @@ def swiftbar(snap: dict) -> str:
     out.append("---")
     # First item, and given the only keyboard shortcut: capture is the one thing
     # here you do in a hurry. `refresh=true` so the count updates once it lands.
-    out.append(f"Capture a task… | shortcut=CmdOrCtrl+shift+r "
+    out.append(f"Capture a task… | sfimage={ICON_CAPTURE} "
+               f"shortcut=CmdOrCtrl+shift+r "
                f"bash=/bin/sh param1={snap['capture']} terminal=false refresh=true")
     out.append("--")
 
     if snap["serving"]:
-        out.append(f"Open board | href={snap['url']}")
+        out.append(f"Open board | sfimage={ICON_BOARD} href={snap['url']}")
     else:
         # Offering a link to a port nobody is listening on is worse than saying
         # so: the click just fails in the browser with nothing to act on.
+        # No icon on this line — it is a statement, not a button.
         out.append(f"Board is not running | color={RED}")
-        out.append(f"Start board | bash=/bin/launchctl param1=kickstart "
+        out.append(f"Start board | sfimage={ICON_START} "
+                   f"bash=/bin/launchctl param1=kickstart "
                    f"param2=-p param3=gui/{os.getuid()}/{BOARD_LABEL} "
                    f"terminal=false refresh=true")
+    # Where the list is actually worked (D9), so it earns a place next to the
+    # board. Omitted rather than shown dead when no database is configured.
+    if snap["notion"]:
+        out.append(f"Open Notion board | sfimage={ICON_NOTION} href={snap['notion']}")
     # `terminal=false` keeps a stray Terminal window from opening on every click.
-    out.append(f"Run a tick now | bash=/bin/launchctl param1=kickstart param2=-p "
+    out.append(f"Run a tick now | sfimage={ICON_TICK} "
+               f"bash=/bin/launchctl param1=kickstart param2=-p "
                f"param3=gui/{os.getuid()}/{LABEL} terminal=false refresh=true")
-    out.append(f"Open log | href=file://{t['log']}")
-    out.append("Refresh | refresh=true")
+    out.append(f"Open log | sfimage={ICON_LOG} href=file://{t['log']}")
+    out.append(f"Refresh | sfimage={ICON_REFRESH} refresh=true")
     return "\n".join(out)
 
 

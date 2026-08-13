@@ -556,6 +556,67 @@ def test_push_and_pull(conn):
     STATE["pages"][page_id]["properties"]["Status"] = {"select": {"name": "Done"}}
     notion.pull(conn)
 
+    print("\n§22 — parking a card by hand, and taking it back out:")
+    # The subtle part: Someday aliases to `todo`, so dragging a card from
+    # "To do" into "Someday" is NOT a status change as far as `read_status` can
+    # see. Both read `todo`. Only the option's NAME can tell, which is why the
+    # membership check runs on every open row rather than only on a change.
+    open_row = next(r for r in db.commitments_to_push(conn)
+                    if r["external_id"] and r["status"] != "done")
+    oid, opage = int(open_row["id"]), open_row["external_id"]
+    STATE["pages"][opage]["properties"]["Status"] = {
+        "select": {"name": notion.DEFERRED_OPTION}}
+
+    before = db.board_summary(conn)
+    stats = notion.pull(conn)
+    after = db.board_summary(conn)
+    row = db.get_commitment(conn, oid)
+
+    check("it is stamped as parked", bool(row["deferred_at"]), True)
+    check("pull counted it", stats["parked"], 1)
+    check("but the local status is still an open one", row["status"], "todo")
+    check("it is not read as unreadable", stats["unreadable"], 0)
+    # The point of the bucket: it stops inflating the number you look at.
+    check("and it drops out of the to-do count", after["todo"], before["todo"] - 1)
+    check("counted separately instead", after["deferred"], 1)
+    check("the total is unchanged, so nothing went missing",
+          after["total"], before["total"])
+    check("the log says what happened",
+          any("parked" in (e["detail"] or "")
+              for e in db.recent_events(conn, 10)), True)
+
+    print("\n  a second pull is not a second parking:")
+    stamp = row["deferred_at"]
+    again = notion.pull(conn)
+    check("nothing new to park", again["parked"], 0)
+    check("and the stamp is not restarted",
+          db.get_commitment(conn, oid)["deferred_at"], stamp)
+
+    print("\n  dragged back out, it is ordinary open work again:")
+    STATE["pages"][opage]["properties"]["Status"] = {"select": {"name": "To do"}}
+    out = notion.pull(conn)
+    check("pull noticed", out["unparked"], 1)
+    check("the stamp is cleared",
+          db.get_commitment(conn, oid)["deferred_at"], None)
+    check("and it counts as to do again", db.board_summary(conn)["todo"],
+          before["todo"])
+
+    print("\n  a parked card is never overdue:")
+    with db.transaction(conn):
+        db.update_commitment(conn, oid, {"due_date": "2020-01-01"})
+    check("overdue while it is ordinary work",
+          db.board_summary(conn)["overdue"] >= 1, True)
+    overdue_before = db.board_summary(conn)["overdue"]
+    with db.transaction(conn):
+        db.set_deferred(conn, oid)
+    check("and not overdue once parked",
+          db.board_summary(conn)["overdue"], overdue_before - 1)
+    with db.transaction(conn):
+        db.clear_deferred(conn, oid)
+        db.update_commitment(conn, oid, {"due_date": None})
+    STATE["pages"][opage]["properties"]["Status"] = {"select": {"name": "To do"}}
+    notion.pull(conn)
+
 
 def test_edge_cases(conn):
     print("\na page added in Notion by hand is ignored, never adopted:")
@@ -638,6 +699,68 @@ def test_archive(conn):
                     "status_options": ["Not started", "Archive"]}
     check("done finds no home rather than the archive",
           notion.status_payload("done", only_archive), None)
+
+    print("\n§22 — the Someday bucket:")
+    parked = new_id()
+    STATE["databases"][parked] = {"id": parked, "properties": {
+        "Name": {"title": {}},
+        "Status": {"status": {"options": [
+            {"id": "p1", "name": "Not started", "color": "gray"},
+            {"id": "p2", "name": "In progress", "color": "blue"},
+            {"id": "p3", "name": "Done", "color": "green"}]}},
+    }}
+    got = notion.ensure_deferred_option(parked)
+    check("the option is created", got["created"], True)
+    check("named the way we spell it", got["option"], notion.DEFERRED_OPTION)
+    names = [o["name"] for o in
+             STATE["databases"][parked]["properties"]["Status"]["status"]["options"]]
+    # It has to go FIRST, because option order is column order and the whole ask
+    # was for it to be the leftmost column.
+    check("and it goes first", names[0], notion.DEFERRED_OPTION)
+    check("without dropping anything that was there", names,
+          [notion.DEFERRED_OPTION, "Not started", "In progress", "Done"])
+    check("existing ids survive, so no option was recreated",
+          [o.get("id") for o in
+           STATE["databases"][parked]["properties"]["Status"]["status"]["options"]][1:],
+          ["p1", "p2", "p3"])
+    check("it reports the position it actually got", got["position"], 1)
+    check("so `first` is true", got["first"], True)
+    check("and there is nothing to warn about", got["note"], "")
+    again = notion.ensure_deferred_option(parked)
+    check("a second call adds nothing", again["created"], False)
+    check("and still finds it", again["option"], notion.DEFERRED_OPTION)
+
+    print("\n  it is read back as OPEN work, never as unreadable:")
+    check("Someday aliases to todo",
+          notion.STATUS_ALIASES.get(notion.DEFERRED_OPTION.lower()), "todo")
+    check("and is recognised as parked", notion.is_deferred(notion.DEFERRED_OPTION), True)
+    check("while To do is not", notion.is_deferred("To do"), False)
+    check("nor is Archive", notion.is_deferred(notion.ARCHIVE_OPTION), False)
+
+    print("\n  NOTHING Ruger creates is ever put there:")
+    # The guard that matters. Someday aliases to `todo`, so without it a board
+    # whose only todo-ish option was Someday would park every new task on arrival.
+    for label, options in (
+        ("alongside the usual ones", [notion.DEFERRED_OPTION, "Not started",
+                                      "In progress", "Done"]),
+        ("Ruger's own vocabulary", [notion.DEFERRED_OPTION, "To do", "Done"]),
+        ("hostile: the ONLY todo-ish option", [notion.DEFERRED_OPTION, "Done"]),
+        ("hostile: with Archive only", [notion.DEFERRED_OPTION,
+                                        notion.ARCHIVE_OPTION]),
+    ):
+        payload = notion.status_payload(
+            "todo", {"status_prop": "Status", "status_type": "status",
+                     "status_options": options})
+        picked = (payload or {}).get("Status", {}).get("status", {}).get("name")
+        check(f"todo never resolves to it ({label})",
+              picked is not None and notion.is_deferred(picked), False)
+    # And when there is genuinely nothing else, Status is omitted rather than
+    # guessed: a card in the default column is recoverable.
+    check("with no usable option it sends no Status at all",
+          notion.status_payload("todo", {"status_prop": "Status",
+                                         "status_type": "status",
+                                         "status_options": [notion.DEFERRED_OPTION]}),
+          None)
 
     print("\nensure_archive_option adds the option and keeps the ones it had:")
     theirs = new_id()

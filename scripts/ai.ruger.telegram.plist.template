@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Long-polls Telegram for captures sent from your phone (section 20).
+     __REPO__ is substituted by scripts/install-agents.sh.
+
+     Its own agent rather than a sixth stage in scripts/wispr-tick.sh: every
+     stage of that tick is batch work where five minutes of latency is
+     invisible, and a chat message wants its answer while you are still looking
+     at the screen. Same reasoning that gave the board its own agent. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>ai.ruger.telegram</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>__REPO__/.venv/bin/python</string>
+    <string>-m</string>
+    <string>pkm</string>
+    <string>telegram</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>__REPO__</string>
+
+  <!-- The process IS the poll, so it has to stay up. It exits non-zero on a bad
+       token or an empty allowlist and launchd will keep retrying that; the log
+       says which, and ThrottleInterval keeps it to twice a minute. -->
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+
+  <key>StandardOutPath</key>
+  <string>__HOME__/.pkm/logs/telegram.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/.pkm/logs/telegram.log</string>
+
+  <!-- Adaptive, not Background: Background throttles I/O, and someone is
+       waiting on their phone for the reply this produces. -->
+  <key>ProcessType</key>
+  <string>Adaptive</string>
+</dict>
+</plist>

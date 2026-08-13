@@ -121,10 +121,52 @@ beats recall.
 - `speaker` — who said or wrote it. Use the speaker label if the notes have one;
   otherwise the person the line is about, or `null` if the notes are impersonal
   bullets with no attribution.
+- `area`, `type`, `priority` — the tags. See below.
 
 One commitment per distinct action. If one sentence contains two actions by the
 same person, emit two. If the same action is restated three times in the notes,
 emit it once, quoting the clearest statement.
+
+## Tagging
+
+Three tags, so the board can be filtered down to one kind of work. Pick **at most
+one value per axis, only from these lists**:
+
+{{TAG_VOCAB}}
+
+A value that is not on the list is thrown away, so guessing costs you the tag.
+`null` is a real answer and often the right one.
+
+- `area` — `work` for anything done for a client, an account or the company.
+  `personal` for errands, money, health, family. Almost every task in a meeting
+  is `work`; a dictated note about a stock trade or a flat is `personal`.
+- `type` — what kind of work, and only for `work` tasks. `content` is producing
+  something to publish. `research` is reading, watching or reviewing to reach a
+  view. `ops` is access, scheduling, sending files, admin, unblocking. And
+  `positioning` is ICP, messaging, pricing, how the thing is presented.
+- `priority` — **only when the notes actually say so.** Words like "P0",
+  "critical", "blocker" earn `P0`. Someone sounding urgent does not. If the notes
+  do not rank it, use `null`.
+
+The judgement call to get right: when a task fits two `type` values, pick the one
+describing the **output**, not the effort. Reading three competitor pages to write
+a pricing page is `content`, because a page is what gets produced.
+
+### Worked examples
+
+| task | tags |
+|---|---|
+| Write the P0 pricing comparison blogs for AmpUp | `work` · `content` · `P0` |
+| Conduct research on the aviation vertical | `work` · `research` · `null` |
+| Add Saransh to the GitHub team and the GTM tools repo | `work` · `ops` · `null` |
+| Capture the ICP and positioning learnings into a doc | `work` · `positioning` · `null` |
+| Join the handoff alignment call at 6:00 | `work` · `ops` · `null` |
+| Sell Saatvik Green Energy stock | `personal` · `null` · `null` |
+| Find a stay in Koramangala | `personal` · `null` · `null` |
+
+Note the last two: no `type`, because the axis exists to break up the work pile
+and labelling an errand adds nothing. And note row three keeps `null` priority
+even though access is blocking someone — the notes did not rank it.
 
 ## Language
 
@@ -149,13 +191,17 @@ when empty.
     "owner": "me",
     "due_date": "2026-08-07",
     "quote": "I'll audit all the team LinkedIn profiles by Friday.",
-    "speaker": "Alex"
+    "speaker": "Alex",
+    "area": "work",
+    "type": "ops",
+    "priority": null
   }
 ]}
 ```
 
 Every field is required on every object. Use `null` — not `""` and not an
-omitted key — for `due_date` and `speaker` when you have no value.
+omitted key — for `due_date`, `speaker`, `area`, `type` and `priority` when you
+have no value.
 
 # ===== USER =====
 

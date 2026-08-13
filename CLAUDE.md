@@ -9,9 +9,10 @@ local board for **correcting** what was extracted, and a Notion database for
 **living with** the list (D9). Email and Slack come later and must not require a
 rewrite.
 
-Notes reach the inbox three ways: a Granola export dropped there by hand, a note
-pasted or uploaded in the board, and — the path that actually runs now — the
-Wispr Flow importer on a 5-minute timer. See "Wispr Flow import" and "The timer".
+Notes reach the inbox four ways: a Granola export dropped there by hand, a note
+pasted or uploaded in the board, a message to a Telegram bot, and — the path that
+actually runs now — the Wispr Flow importer on a 5-minute timer. See "Wispr Flow
+import", "The timer" and "Telegram".
 
 The local board is not redundant. Correcting an extraction needs the evidence
 sitting next to the task, which a generic task tool cannot show you — that is
@@ -25,9 +26,14 @@ notes, or every promise you made is filed as one made to you.
 
 ```bash
 .venv/bin/python -m pkm wispr             # import Wispr Flow meetings into the inbox
+.venv/bin/python -m pkm telegram --whoami # which chat ids may write to the board
+.venv/bin/python -m pkm telegram          # long-poll for captures from your phone
 .venv/bin/python -m pkm doctor            # provider, model, key, inbox, db
 .venv/bin/python -m pkm                   # sync the inbox, then serve the board
 .venv/bin/python -m pkm sync --table      # extract and print a table, no UI
+.venv/bin/python -m pkm tag               # tag existing tasks: area, type, priority
+.venv/bin/python -m pkm tag --counts      # how the open board breaks down
+.venv/bin/python -m pkm table --area work --open   # one slice of the board
 .venv/bin/python -m pkm drops             # what the quote check threw away
 .venv/bin/python -m pkm models gemma      # what the endpoint serves (openai path)
 ```
@@ -98,7 +104,7 @@ bar a candidate has to clear and the order to check it in.
 
 ## Tests
 
-No framework — scripts that print PASS/FAIL and exit non-zero. 956 assertions.
+No framework — scripts that print PASS/FAIL and exit non-zero. 1,187 assertions.
 
 `scratch/stress.py` is the other kind: hostile input, twelve concurrent writers,
 injected failures, and — with `STRESS_LIVE=1` — a real model and a real Notion.
@@ -112,8 +118,10 @@ instead of assuming it. It found the two bugs below.
 .venv/bin/python scratch/test_providers.py          # JSON salvage + shape check      (38)
 .venv/bin/python scratch/test_ui.py                 # ingest, sources, design rules   (63)
 .venv/bin/python scratch/test_tasks.py              # read-only board, merge-refresh  (81)
-.venv/bin/python scratch/test_notion.py             # push/pull/archive vs a fake    (190)
+.venv/bin/python scratch/test_notion.py             # push/pull/archive vs a fake    (228)
 .venv/bin/python scratch/test_wispr.py              # Wispr import, end to end        (84)
+.venv/bin/python scratch/test_telegram.py           # phone capture, offset as ACK    (63)
+.venv/bin/python scratch/test_tags.py               # vocabulary, backfill, fitting   (96)
 .venv/bin/python scratch/test_capture_handoff.py    # capture layer -> inbox          (26)
 .venv/bin/python scratch/test_status.py             # counts, done clock, liveness    (94)
 .venv/bin/python scratch/test_capture.py            # capture -> tasks -> Notion      (50)
@@ -142,12 +150,15 @@ pkm/config.py           env-var config, no required values
 pkm/db.py               all SQL. Board state lives here, not the browser (D6)
 pkm/connectors/inbox.py markdown + frontmatter reader (D2)
 pkm/connectors/notion.py push content out, pull status back (D9). Off the ingest path
+pkm/connectors/telegram.py  a message from your phone -> capture.run (§20). Polls, never hosted
 pkm/episodes.py         events -> episodes grouping; 1:1 for meetings, not for Slack
 pkm/extract.py          one model call per episode + the verbatim-quote check
 pkm/providers/          the only code that knows which model answers
 pkm/prompts/            the extraction prompt, editable without touching code
 pkm/notes.py            UI ingest, source detail, manual task creation
 pkm/settings.py         reads/writes the provider settings in .env
+pkm/tags.py             the closed tag vocabulary; the only gate a tag passes (§21)
+pkm/tagger.py           `pkm tag` — tag rows that already exist. Fenced, batched
 pkm/dedup.py            Jaccard over stopworded tokens (D4)
 pkm/similar.py          the LLM tie-break for paraphrased duplicates (D17)
 pkm/instruct.py         "mark the deck one done" -> edits to existing rows (D19)
@@ -159,6 +170,8 @@ pkm/capture.py          a dictated line -> inbox -> tasks -> Notion (§10)
                         the archive sweep lives in connectors/notion.py (§18)
 menubar/RugerBar.swift  the menu bar app. Shells into pkm; owns no rules
 pkm/prompts/extract_capture.md   captures get their own prompt. D14
+pkm/prompts/tags.md              the tag vocabulary. Edit this, not the code (§21)
+pkm/prompts/tag_tasks.md         the backfill prompt: many tasks, one call
 scripts/ruger.5m.sh     SwiftBar plugin. A wrapper, so the logic stays testable
 scripts/ruger-capture.sh the capture dialog, for the SwiftBar route
 scripts/capture-dialog.js a real multi-line box through the ObjC bridge
@@ -551,6 +564,20 @@ launchctl print     gui/$(id -u)/ai.ruger.wispr | grep -E "runs|last exit"
   `KeepAlive`. Both are installed from templates by `scripts/install-agents.sh`,
   because a plist carries absolute paths and committing one person's home
   directory is how the timer became unreproducible the first time.
+- **There is one Notion link shape, and `config.notion_url()` owns it.** Notion
+  accepts the bare 32-character id in a path and redirects, so the sidebar button
+  and the menu bar need no API call to draw a link. It is surfaced three ways —
+  `settings.current()["notion_url"]` for the board, `status.snapshot()["notion"]`
+  for the menu bar and SwiftBar — and every one of them **hides the button when
+  the string is empty** rather than offering a link to nowhere, the same rule as
+  `board_up()`.
+- **The sidebar's Notion item is an `<a>`, not a `<button>`.** It leaves the app,
+  so it has to middle-click and cmd-click like a link. That means `a.nav-item`
+  needs `text-decoration: none` and `box-sizing: border-box` — without the latter
+  the `width: 100%` plus padding pushes it off the `left: 16` edge every other nav
+  row shares.
+- **`loadConfig()` runs at boot now, not only when Settings opens.** The Notion
+  button has to be there before you go looking for it.
 - **The menu probes the port before offering a link.** `status.board_up()` is a
   TCP connect, not an HTTP request: it answers the only question a link needs and
   cannot be confused by a slow first render. A link to a dead port is worse than
@@ -560,6 +587,30 @@ launchctl print     gui/$(id -u)/ai.ruger.wispr | grep -E "runs|last exit"
   capture, so the rules stay in Python where they are testable and the menu cannot
   disagree with the board. `test_status.py` asserts the exact JSON keys the Swift
   parses: rename one and the app renders zeros in silence.
+- **The panel's action row is real bordered buttons, not text.** They were 11.5pt
+  borderless labels in `secondaryLabelColor`, which read as a line of disabled
+  grey words — you had to already know they were pressable. Bordered `.rounded`
+  at `.small` gets a resting fill, a real hover and a focus ring from AppKit, and
+  stays legible in both appearances with no second colour table. Quit keeps the
+  border but takes the secondary colour: tinting it red would make the most
+  destructive action the most eye-catching thing in the panel.
+- **`sfimage` is the only affordance SwiftBar has, so the rule is absolute:
+  every actionable item carries one and no informational line does.** The icon
+  column then *is* the signal that something can be clicked. An action added
+  without an icon reads as more grey status text and nobody presses it;
+  `test_status.py` asserts both halves of that.
+- **The panel and the SwiftBar menu use the SAME symbols for the same actions.**
+  Board is `list.bullet.rectangle`, Notion `arrow.up.right`, tick
+  `arrow.clockwise`. Two surfaces, four actions — different glyphs would read as
+  different features.
+- **An SF Symbol boxed at 11pt can read as something else entirely.** `Notion`
+  started as `arrow.up.forward.square`, whose triangle fills its frame at that
+  size and reads as a *play* button. Same class of mistake as the stroked gear
+  that read as a sun on the board. A bare `arrow.up.right` is unambiguous.
+- **`--snapshot` must populate anything the panel draws conditionally.** The
+  harness built a `Snapshot()` that never set `notion`, so the new button hid
+  itself and the render showed a layout that could not be checked — the one tool
+  that inspects that panel was blind to it.
 - **The panel is a stack against one spacing scale, never hand-placed frames.**
   It was 360x268 of absolute rectangles, which drift the moment a string changes
   length and cannot follow a longer status line. `Metric` holds the numbers.
@@ -632,6 +683,140 @@ there. Nothing new reaches `events` (D2, for the third time).
 - **Ruger records no audio (D12).** The dialog is a text field; dictation is
   Wispr Flow's job or the OS's. Do not add a recorder without also picking a
   transcription route — the model configured here is text-only.
+
+## Tags (§21)
+
+Three axes on a commitment — `area` (personal/work), `type` (content/research/
+ops/positioning), `priority` (P0/P1/P2) — each holding at most one value, so 27
+open tasks can be filtered to one kind of work. `pkm/tags.py`, `pkm/tagger.py`,
+`pkm/prompts/tags.md`.
+
+- **The vocabulary is a closed list in `pkm/prompts/tags.md`, rendered into all
+  three prompts at call time.** Never paste it into a prompt file: the list the
+  model is shown and the list `tags.normalise` accepts have to be one list, and
+  two copies disagree by the second edit. `{{TAG_VOCAB}}` is the placeholder.
+- **Free-form tags were the alternative and they fail concretely**, not vaguely:
+  over 27 real tasks a model produces `linkedin`, `LinkedIn` and `linkedin-post`,
+  sixteen tags for twenty-seven tasks, most used once. That is a second inbox.
+- **`tags.normalise` repairs packaging only.** Case and quotes yes; meaning never.
+  `positioning-strategy` is not `positioning` — a near miss returns None, the
+  same rule `parse_json_object` follows for a wrong-shaped response.
+- **A bad tag costs the tag, never the commitment.** `extract.validate` drops the
+  value to None and keeps the task. Do not make a tag a reason to reject a row.
+- **Precision beats recall harder here than in extraction.** A missing tag is
+  visible in the untagged pile and gets fixed; a wrong tag hides the task inside
+  a filter you trust. Both prompts say to return `null` over a best guess.
+- **`priority` comes from the words, never from tone.** "P0" in the text earns
+  `P0`; someone sounding urgent does not. A board where everything is P0 has no
+  priorities.
+- **No CHECK constraint on the three columns.** The vocabulary is a file a human
+  edits, and widening a SQLite CHECK means rebuilding the table under a live
+  database — so adding one value would be a migration. `tags.normalise` is the
+  gate; the column just stores what it returned.
+- **An index over an added column cannot live in `schema.sql`.** That file runs
+  *before* `db._ADDED_COLUMNS` does its ALTERs, so on an existing database the
+  `CREATE INDEX` raises "no such column" and every later query dies with it.
+  `db._ADDED_INDEXES` runs after the ALTERs. This cost a broken `pkm` on the
+  live board for one command.
+- **`tagged_at` is what makes `pkm tag` free to re-run.** It records that
+  *something looked*, so a task the model deliberately left untagged is not
+  re-asked. Keyed on the stamp, not on the columns being empty, or every backfill
+  would spend calls to produce the same nothing.
+- **`set_tags` does not set `edited`.** Extraction and the backfill are machines
+  deciding a tag, and flagging the row as human-touched would stop
+  `reextract_episode` ever refreshing its wording again. The board passes
+  `mark_edited=True`, because there a person really did decide.
+- **The backfill is fenced like an instruction, because there is no quote to
+  check.** Only ids that were offered, only the three axes, every value through
+  the vocabulary. An id the model invented is discarded, never looked up — that
+  is how a tag lands on someone else's task.
+- **One call carries up to 25 tasks.** `tagger.BATCH`. Tagging a board one row at
+  a time is a command nobody runs; same reasoning as `similar.py` sending every
+  candidate at once. 25 rather than 60 because that is where a small model starts
+  renumbering.
+- **Tags reach Notion through `notion.send_tags`, NOT through push.** Push
+  creates and does not overwrite (§12, D21) and these cards already exist. A
+  `push --resend` would rewrite every content property and revert a card renamed
+  in Notion — far too high a price for a tag. Only the three columns move, the
+  same way the status path sends only the column that changed.
+- **`notion.fit` drops any property the target database lacks.** Push is
+  O(board), so one unknown property name is a 400 on *every* card rather than
+  one. A board that has not been through `pkm notion setup` again gets cards
+  without tags: landing incomplete is recoverable, never arriving is not. An
+  empty `properties` in the profile means "unknown, send everything", which is
+  what `--dry-run` produces since it never reads the database.
+- **`content_properties` sends `{"select": None}` for an unset axis, not an
+  omitted key.** An omitted key leaves whatever the card already had, so a tag
+  removed locally would reappear on the next resend.
+- **`db.tag_counts` validates its axis name against `tags.AXES`.** It is
+  interpolated into the query, so a caller-supplied column name is how an
+  injection gets in.
+- **Chips: `area` and `P0` get colour, `type` stays muted.** Four more coloured
+  chips per row turns a calm list into a paint chart and the thing you scan for
+  stops standing out. It reuses existing colour token pairs, so no new
+  light-mode counterpart was needed — which `test_ui.py` would otherwise catch.
+
+## Telegram
+
+`pkm/connectors/telegram.py`, §20 in the PRD. A message to a bot becomes a task.
+It is a transport, not a second pipeline: it hands text to `capture.run` and
+answers with `capture.summarise`, so the capture prompt, the quote floor, dedup,
+the log, the push and the §11 router all come along unchanged.
+
+- **Nothing is hosted, and that is the design.** `getUpdates` is a long poll, so
+  the laptop calls Telegram and there is no public endpoint, no certificate, no
+  account, and no second copy of the task text. A `setWebhook` version would need
+  a deployed function *and* a queue between it and this machine's SQLite, which
+  is polling with an extra hop and an extra secret. Do not "modernise" this into
+  a webhook.
+- **The cost is the sleep window, and it is 24 hours.** Telegram queues
+  undelivered updates that long, so a message sent to a closed laptop is captured
+  on wake. Past 24h it is gone. That is the whole thing hosting would have bought.
+- **The offset is an ACK, not a bookmark.** `getUpdates(offset=N)` also tells
+  Telegram to forget everything below N, permanently. So it is committed after
+  the message is dealt with, and **per message, not per batch** — a batch is
+  however much arrived while the machine slept, and a crash halfway through must
+  not replay the half that already made tasks. It lives in `connector_state`
+  because the repo has already moved home directory once for TCC.
+- **Three outcomes, deliberately distinct.** *captured*: on the board, acked.
+  *deferred*: `capture.run` returned an error, acked **anyway** because the note
+  is already in the inbox and the next sync retries it — replaying would extract
+  it twice. *held*: something unforeseen, **not** acked, and the batch stops so
+  the rest keep their order. Reporting a deferred capture as "1 captured" would
+  be a log that lies about where your task is.
+- **Never acknowledge before the work is done, and never fail to acknowledge a
+  message you cannot ever process.** The first loses a thought silently; the
+  second wedges the loop on one bad message forever. A stranger's message and a
+  photo with no caption are both acked for exactly that reason.
+- **The allowlist fails closed.** An empty `PKM_TELEGRAM_CHAT` refuses to poll
+  rather than accepting everyone, because a bot token is a bearer credential and
+  anyone who finds the handle can write to your board. §5 is no help: the quote
+  check defends against a lying model, not a hostile note, and a stranger's
+  sentence quoted verbatim passes it.
+- **An unlisted chat gets silence, not a refusal.** A reply confirms to whoever
+  guessed the handle that the bot is live and attended, and there is nothing they
+  could usefully be told.
+- **`--whoami` acknowledges nothing.** That is what makes it a pairing step: the
+  message you send to find your chat id is still queued, so the first thing you
+  type is not wasted.
+- **Replies are plain text, never `parse_mode`.** A task line carries
+  underscores, asterisks and brackets, and Markdown mode answers a stray one with
+  HTTP 400 — so formatting would lose exactly the replies that quote real tasks.
+- **Telegram reports failure in the body with HTTP 200.** Judge by `ok`, not by
+  the status code. 401 and 409 are translated in `_explain` because both arrive
+  looking like something else: 409 means a second poller or a leftover webhook,
+  which reads as "the bot is broken".
+- **`allowed_updates` is `["message"]` on purpose.** Otherwise edits, reactions
+  and channel posts queue up and get silently acked by the next offset — and an
+  edited message arriving as new work would duplicate a task.
+- **The token is a third secret.** In `SECRET_KEYS`, out of `EDITABLE`: there is
+  no settings UI for it, because a browser being able to repoint your bot is the
+  same class of hole as it repointing the database.
+- **Its own launchd agent, not a sixth stage in the tick.** Every stage of
+  `wispr-tick.sh` is batch work where five minutes is invisible; a chat message
+  wants its answer while you are still looking at the screen. `install-agents.sh`
+  installs `ai.ruger.telegram` only once a token and an allowlist both exist —
+  a KeepAlive agent with no bot is a log full of one line every 30 seconds.
 
 ## Duplicates and instructions
 
@@ -728,6 +913,38 @@ of commitments that read as yours.
   to be read, so "Refresh tasks" on a muted note must not silently do nothing.
 - **The note is kept.** Deleting it would take the transcript and the evidence
   with it, and the recording is still worth having.
+
+## Someday (§22)
+
+A parked bucket: real work, no urgency. A Status option in Notion called
+**Someday**, first column, filled by hand only.
+
+- **Nothing Ruger creates is ever put there, and that is enforced.**
+  `status_payload` excludes it from the alias fallback — Someday folds to `todo`,
+  so without the guard a board whose only todo-ish option was Someday would park
+  every new task on arrival. When nothing else matches it returns None and push
+  omits Status: a card in the default column is recoverable, a card auto-parked is
+  work that quietly vanished. `test_notion.py` pins all four hostile shapes.
+- **Locally it is `todo` plus a `deferred_at` stamp, not a fourth status.** Same
+  reason as Archive: the `status` CHECK cannot be widened under a live database.
+- **It aliases to `todo`,** because parked work is still open. Without that,
+  `pull` counts every parked card as `unreadable` forever.
+- **So identity is the option NAME, and the check runs on every open row** — not
+  only on a status change. Dragging "Not started" → "Someday" is not a change to
+  `read_status`: both read `todo`. This is the trap; `is_deferred` is the answer,
+  exactly as `is_archived` is for §18.
+- **Parked work is out of `todo`, out of `overdue`, and out of the board's
+  pending count.** That IS the feature. Counting it in the number you check to
+  decide what to do next would undo the bucket while looking like support for it.
+  And a due date on "whenever" is not a deadline.
+- **NOT named "Backlog".** `STATUS_ALIASES` already folds that to todo, so the
+  two would be indistinguishable on the way back in.
+- **Option order IS honoured on a `status` property — measured 2026-08-10**, which
+  corrects the §18 note. Sending the full options list with Someday first put it
+  first in the array and first within the To-do group, which is what a board view
+  columns by. What still cannot be done is moving an option between *groups*, so
+  Archive remains stranded in To-do. `ensure_deferred_option` reads the database
+  back and reports the position it actually got.
 
 ## The archive (§18)
 
@@ -870,3 +1087,29 @@ in the 404 message rather than passing Notion's wording through.
 - **The Notion token is a separate secret from `PKM_API_KEY`.** One reads
   meetings, the other writes your task list. Both live in the gitignored `.env`,
   both are in `SECRET_KEYS`, and neither is returned by `GET /api/config`.
+  `PKM_TELEGRAM_TOKEN` is the third, and it is the one that can *answer* your
+  chat rather than only read or write a list.
+
+## Keys never reach a commit
+
+`sh scripts/install-hooks.sh` points `core.hooksPath` at `scripts/githooks`, so
+the pre-commit check is version-controlled and one command re-arms it after a
+clone. A hook copied into `.git/hooks` is a hook exactly one machine has — the
+same reason the launchd plists are templates.
+
+It refuses a staged `.env` (even force-added) and the key shapes this repo uses:
+Telegram, Anthropic, Notion, Featherless, Google, OpenAI, plus any hardcoded
+`*_TOKEN` / `*_API_KEY` assignment. `git commit --no-verify` is the deliberate
+override.
+
+- **It scans staged content, not the working tree.** What is about to be
+  recorded is the only thing that matters, and blocking on a secret you have
+  already unstaged trains people to reach for `--no-verify`.
+- **Each rule is anchored on a known prefix, never on "looks random".** An
+  entropy-and-length rule fires on hashes, base64 fixtures and Notion page ids,
+  and a hook that cries wolf gets bypassed by habit — which is worse than not
+  having one.
+- **It is a backstop, not the protection.** The protection is that keys live in
+  the gitignored `.env` and nothing reads them into a tracked file. The hook
+  catches the accident: a debug print, a token pasted into a comment, a
+  `git add -A` that swept up a scratch file.

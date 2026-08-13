@@ -13,7 +13,7 @@ import re
 import unicodedata
 from pathlib import Path
 
-from . import config, dedup
+from . import config, dedup, tags
 
 PROMPTS = Path(__file__).resolve().parent / "prompts"
 PROMPT_PATH = PROMPTS / "extract_commitments.md"
@@ -92,6 +92,16 @@ COMMITMENT_SCHEMA = {
                     },
                     "quote": {"type": "string", "description": "Verbatim from the notes."},
                     "speaker": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    # §21. Deliberately NOT in `required`: a weak model asked for
+                    # three more mandatory keys is a weak model that botches the
+                    # whole object, and losing a commitment to gain a tag is the
+                    # wrong trade. Absent reads as untagged, which is a fine answer.
+                    "area": {"anyOf": [{"type": "string"}, {"type": "null"}],
+                             "description": "personal | work | null."},
+                    "type": {"anyOf": [{"type": "string"}, {"type": "null"}],
+                             "description": "content | research | ops | positioning | null."},
+                    "priority": {"anyOf": [{"type": "string"}, {"type": "null"}],
+                                 "description": "P0 | P1 | P2 | null. Only if the notes say so."},
                 },
                 "required": ["task", "direction", "owner", "due_date", "quote", "speaker"],
                 "additionalProperties": False,
@@ -208,6 +218,10 @@ def render(template: str, episode) -> str:
         "MEETING_DATE": episode["started_at"],
         "ME_NAMES": ", ".join(config.ME_ALIASES),
         "PARTICIPANTS": ", ".join(participants) if participants else "(not recorded)",
+        # §21: rendered from pkm/prompts/tags.md, never pasted into the prompt
+        # files. The list the model is shown and the list `tags.normalise`
+        # accepts are then the same list by construction.
+        "TAG_VOCAB": tags.for_prompt(),
         "TRANSCRIPT": episode["transcript"],
     }
     return fill(template, values)
@@ -387,6 +401,12 @@ def validate(raw: dict, episode: dict) -> tuple[list[dict], list[dict]]:
         if direction == "mine":
             owner = "me"
 
+        # §21: a tag outside the vocabulary is dropped to None, never repaired to
+        # the nearest option and never a reason to drop the commitment. A task
+        # that arrives untagged is visible in the untagged pile; a task filed
+        # under a heading the model invented is not.
+        tag = tags.read(record)
+
         kept.append({
             "task": re.sub(r"\s+", " ", task).rstrip(". "),
             "task_norm": dedup.normalise_text(task),
@@ -397,6 +417,9 @@ def validate(raw: dict, episode: dict) -> tuple[list[dict], list[dict]]:
             "quote": record["quote"].strip(),
             "speaker": (record.get("speaker") or "").strip() or None,
             "quote_match": how,
+            "area": tag["area"],
+            "type": tag["type"],
+            "priority": tag["priority"],
         })
 
     return kept, dropped

@@ -111,6 +111,39 @@ Aim for three to twelve words. Dictation runs on; a card should not.
   that is not in the text verbatim gets the whole task thrown away. Dictation
   produces odd spellings and missing commas — copy them exactly as they appear.
 - `speaker` — always `null` here. Nobody was speaking to anybody.
+- `area`, `type`, `priority` — the tags. See below.
+
+## Tagging
+
+Three tags, so the board can be filtered down to one kind of work. Pick **at most
+one value per axis, only from these lists**:
+
+{{TAG_VOCAB}}
+
+A value that is not on the list is thrown away, so guessing costs you the tag.
+`null` is a real answer and often the right one.
+
+- `area` — `personal` for errands, money, health, family, travel. `work` for
+  anything done for a client, an account or the company. **A dictated note is far
+  more likely to be `personal` than a meeting is**: a captured thought is often
+  the errand you remembered on the way somewhere.
+- `type` — only for `work` tasks. `content` is producing something to publish,
+  `research` is reading or reviewing to reach a view, `ops` is access, scheduling,
+  sending and admin, `positioning` is ICP, messaging and pricing. Leave `null` on
+  a `personal` task.
+- `priority` — **only if the note says so.** "This is P0" earns `P0`. Sounding
+  urgent, or saying "I need to", does not.
+
+### Worked examples
+
+| capture | tags |
+|---|---|
+| "sell saatvik green energy stock" | `personal` · `null` · `null` |
+| "find a stay in koramangala" | `personal` · `null` · `null` |
+| "book a dentist appointment" | `personal` · `null` · `null` |
+| "i want to write a linkedin post about the cloudflare pay" | `work` · `content` · `null` |
+| "add me to the team slack channel" | `work` · `ops` · `null` |
+| "P0 - de-anonymize the case studies" | `work` · `content` · `P0` |
 
 ## Language
 
@@ -134,7 +167,10 @@ key names exactly. `commitments` must be present even when empty.
     "owner": "me",
     "due_date": "2026-08-06",
     "quote": "send maya the revised deck tomorrow",
-    "speaker": null
+    "speaker": null,
+    "area": "work",
+    "type": "ops",
+    "priority": null
   },
   {
     "task": "Book the trade show banner",
@@ -142,13 +178,16 @@ key names exactly. `commitments` must be present even when empty.
     "owner": "me",
     "due_date": null,
     "quote": "and book the trade show banner",
-    "speaker": null
+    "speaker": null,
+    "area": "work",
+    "type": "ops",
+    "priority": null
   }
 ]}
 ```
 
 Every field is required on every object. Use `null` — not `""`, not an omitted
-key — for `due_date` and `speaker`.
+key — for `due_date`, `speaker`, `area`, `type` and `priority`.
 
 # ===== USER =====
 

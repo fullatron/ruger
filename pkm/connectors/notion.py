@@ -55,6 +55,13 @@ TITLE_PROP = "Task"
 ID_PROP = "Ruger ID"
 STATUS_PROP = "Status"
 
+# §21. The tag axes, as they read on a Notion card. Capitalised because these are
+# column headings a person looks at, while the stored values stay lowercase.
+AREA_PROP = "Area"
+TYPE_PROP = "Type"
+PRIORITY_PROP = "Priority"
+TAG_PROPS = {"area": AREA_PROP, "type": TYPE_PROP, "priority": PRIORITY_PROP}
+
 STATUS_TO_NOTION = {"todo": "To do", "doing": "In progress", "done": "Done"}
 
 # §18. Where a finished card goes once it has stopped being interesting. This is
@@ -63,6 +70,21 @@ STATUS_TO_NOTION = {"todo": "To do", "doing": "In progress", "done": "Done"}
 # it back to `done` when it is read.
 ARCHIVE_OPTION = "Archive"
 ARCHIVE_NAMES = {"archive", "archived", "filed"}
+
+# §22. Work that is real but not urgent: do it when the opportunity turns up.
+# "Someday" is the GTD term for exactly this bucket and it is one word, which a
+# column header needs. NOT "Backlog" — `STATUS_ALIASES` already folds that to
+# todo, so the two would be indistinguishable on the way back in.
+#
+# Locally a deferred commitment is simply `todo` with a `deferred_at` stamp, for
+# the same reason Archive is not a fourth status: `commitments.status` has a
+# CHECK and widening one means rebuilding the table under a live database.
+#
+# **Nothing Ruger creates is ever put here.** It is a bucket the human fills by
+# hand; see the guard in `status_payload`.
+DEFERRED_OPTION = "Someday"
+DEFERRED_NAMES = {"someday", "some day", "later", "eventually", "opportunistic",
+                  "when i can"}
 
 # How long a card sits in Done before it is filed away.
 ARCHIVE_AFTER_DAYS = 3
@@ -80,12 +102,22 @@ STATUS_ALIASES = {
     # into Archive would read back as unrecognised and be counted `unreadable`
     # forever, which is the feature reporting itself as broken.
     "archive": "done", "archived": "done", "filed": "done",
+    # §22. Deferred work is still OPEN work, so it folds to todo — otherwise
+    # `pull` would count every parked card as `unreadable` forever and the
+    # feature would report itself as broken. The distinction survives in
+    # `deferred_at`, tracked by option name, exactly as Archive is.
+    "someday": "todo", "some day": "todo", "later": "todo",
+    "eventually": "todo", "opportunistic": "todo", "when i can": "todo",
 }
 
 # D3's mine/theirs survives the trip as Notion's own chip colours.
 SCHEMA = {
     TITLE_PROP: {"title": {}},
     STATUS_PROP: {"select": {"options": [
+        # §22 first, because option order is column order in a board view and
+        # the parked bucket belongs at the left edge where it is glanced at
+        # rather than worked through.
+        {"name": DEFERRED_OPTION, "color": "purple"},
         {"name": "To do", "color": "default"},
         {"name": "In progress", "color": "blue"},
         {"name": "Done", "color": "green"},
@@ -104,6 +136,30 @@ SCHEMA = {
     "Source": {"select": {"options": [
         {"name": "Extracted", "color": "default"},
         {"name": "Added by hand", "color": "orange"},
+    ]}},
+    # §21. `select` rather than `multi_select`: each axis holds at most one value,
+    # and a single select is what Notion can group a board view by. Unlike
+    # `status`, a select's options CAN be created over the API, so these arrive
+    # fully populated and need no manual step — the opposite of ensure_archive_option.
+    #
+    # The option lists here mirror pkm/prompts/tags.md. They are not read from it:
+    # colours are a Notion concern with no place in a vocabulary a human edits,
+    # and a value added to the file still works because Notion creates a missing
+    # select option on first write. `pkm notion setup` reports any drift.
+    AREA_PROP: {"select": {"options": [
+        {"name": "work", "color": "blue"},
+        {"name": "personal", "color": "yellow"},
+    ]}},
+    TYPE_PROP: {"select": {"options": [
+        {"name": "content", "color": "purple"},
+        {"name": "research", "color": "brown"},
+        {"name": "ops", "color": "gray"},
+        {"name": "positioning", "color": "pink"},
+    ]}},
+    PRIORITY_PROP: {"select": {"options": [
+        {"name": "P0", "color": "red"},
+        {"name": "P1", "color": "orange"},
+        {"name": "P2", "color": "default"},
     ]}},
     ID_PROP: {"number": {"format": "number"}},
 }
@@ -235,7 +291,33 @@ def content_properties(row: sqlite3.Row | dict) -> dict:
         "Source": {"select": {"name": "Added by hand"
                               if row.get("origin") == "manual" else "Extracted"}},
         ID_PROP: {"number": int(row["id"])},
+        # §21. `{"select": None}` is how Notion clears a select, and it is the
+        # right payload for an untagged row: an omitted key would leave whatever
+        # the card already had, which on a resend would make a tag you removed
+        # locally reappear.
+        **{prop: {"select": ({"name": row.get(axis)} if row.get(axis) else None)}
+           for axis, prop in TAG_PROPS.items()},
     }
+
+
+def fit(properties: dict, profile: dict) -> dict:
+    """Drop any property this database does not have.
+
+    Push is O(board), so one unknown property name is a 400 on *every* card. The
+    board this was first pointed at predates the tag columns (§21), and a person
+    who has not run `pkm notion setup` again should get cards without tags, not
+    no cards at all — the same trade `status_payload` makes when no option
+    matches: landing incomplete is recoverable, never arriving is not.
+
+    An empty `properties` list in the profile means "unknown, send everything",
+    which is what `--dry-run` produces since it never reads the database.
+    """
+    known = set(profile.get("properties") or ())
+    if not known:
+        return dict(properties)
+    title = profile.get("title") or TITLE_PROP
+    return {name: value for name, value in properties.items()
+            if name in known or name == title}
 
 
 def page_body(row: sqlite3.Row | dict) -> list:
@@ -316,6 +398,17 @@ def is_archived(page_or_name: dict | str) -> bool:
     name = (page_or_name if isinstance(page_or_name, str)
             else read_status_name(page_or_name))
     return name.strip().lower() in ARCHIVE_NAMES
+
+
+def is_deferred(page_or_name: dict | str) -> bool:
+    """Is this option (or page) sitting in the §22 parked bucket?
+
+    By name, never by status: Someday aliases to `todo`, so `read_status` cannot
+    tell a parked card from an ordinary one. Same reason `is_archived` exists.
+    """
+    name = (page_or_name if isinstance(page_or_name, str)
+            else read_status_name(page_or_name))
+    return name.strip().lower() in DEFERRED_NAMES
 
 
 def archive_option(profile: dict) -> str:
@@ -490,6 +583,83 @@ def ensure_archive_option(database_id: str | None = None) -> dict:
             "grouped": grouped, "note": note, "property": prop, "type": kind}
 
 
+def ensure_deferred_option(database_id: str | None = None) -> dict:
+    """Give the board a parked bucket, and try to put it first (§22).
+
+    Adding a Status option works over the API — measured, against Notion's own
+    documentation saying otherwise (§18). **Position is the open question**, and
+    it differs by property type:
+
+      - a `select` stores a flat ordered list, and a board view groups in that
+        order, so sending the list with this option at the front should place it
+        at the left edge;
+      - a `status` stores options *and* groups, and a `groups` PATCH is accepted
+        and silently ignored. Column order there follows the groups, so the API
+        very likely cannot move it.
+
+    So this asks, then **reads the database back and reports the position it
+    actually got** rather than believing the 200. `first` is False when the
+    option did not land at the front, and `note` says what to drag. Claiming a
+    success the board does not show would be worse than saying so.
+
+    Returns {'option', 'created', 'first', 'position', 'options', 'note',
+             'property', 'type'}.
+    """
+    database_id = config.notion_id(database_id) or _database()
+    prop, kind, spec = _status_spec(database_id)
+
+    def names() -> list[str]:
+        _p, _k, current = _status_spec(database_id)
+        return [o.get("name", "") for o in current.get("options") or []]
+
+    existing = next((o.get("name", "") for o in spec.get("options") or []
+                     if is_deferred(o.get("name", ""))), "")
+    created = False
+    if not existing:
+        # The whole existing list goes back with it, and this option goes FIRST.
+        # A select *replaces* the list it is given, so an option left out is
+        # deleted and every card sitting in it loses its status (§18). Identify
+        # by id where there is one and by name otherwise; never drop an entry.
+        options = [{k: v for k, v in (("id", o.get("id")), ("name", o.get("name")),
+                                      ("color", o.get("color"))) if v}
+                   for o in spec.get("options") or []]
+        _request("PATCH", f"/databases/{database_id}", {"properties": {
+            prop: {kind: {"options": [{"name": DEFERRED_OPTION,
+                                       "color": "purple"}] + options}}}})
+        after = names()
+        existing = next((n for n in after if is_deferred(n)), "")
+        if not existing:
+            raise NotionError(
+                f"Notion accepted the change but the {prop} column still has no "
+                f"{DEFERRED_OPTION} option. Add one by hand in Notion: open the "
+                f"{prop} property, then Edit property, then + Add option."
+            )
+        created = True
+        # Nothing may have been lost, but say so if it was rather than finding out
+        # later from a card with no status.
+        lost = [o["name"] for o in options if o.get("name") and o["name"] not in after]
+        if lost:
+            raise NotionError(
+                f"the {prop} column lost option(s) {', '.join(lost)} while adding "
+                f"{DEFERRED_OPTION}. Re-add them in Notion; cards that sat in them "
+                f"have no status now."
+            )
+
+    current = names()
+    position = current.index(existing) + 1 if existing in current else 0
+    first = position == 1
+
+    note = ""
+    if not first:
+        note = (f"“{existing}” is option {position} of {len(current)} in the {prop} "
+                f"property, not the first. Notion orders a “{kind}” column by its "
+                f"groups and ignores an API request to move one, so drag it to the "
+                f"top of {prop} once in Notion and it will stay there.")
+    return {"option": existing, "created": created, "first": first,
+            "position": position, "options": current, "note": note,
+            "property": prop, "type": kind}
+
+
 def title_property(database_id: str) -> str:
     """Whatever the database calls its title column."""
     return board_profile(database_id)["title"]
@@ -561,9 +731,13 @@ def status_payload(local: str, profile: dict) -> dict | None:
         # Archive is excluded: it aliases to `done` on the way in, and without
         # this guard a database offering only Archive would open every finished
         # card straight into it, which is a sweep the human never asked for.
+        # Someday is excluded for the same reason and it matters more: it
+        # aliases to `todo`, so without this guard a board whose only todo-ish
+        # option was Someday would park every new task the moment it arrived —
+        # and §22 says nothing Ruger creates is ever put there.
         pick = next((o for o in options
                      if STATUS_ALIASES.get(o.strip().lower()) == local
-                     and not is_archived(o)), None)
+                     and not is_archived(o) and not is_deferred(o)), None)
     if pick is None and not options:
         pick = wanted
     if pick is None:
@@ -582,6 +756,51 @@ def _database() -> str:
             "PKM_NOTION_DB."
         )
     return database_id
+
+
+def send_tags(conn: sqlite3.Connection, ids: set[int], *,
+              dry_run: bool = False) -> int:
+    """PATCH just the tag properties onto pages that already exist (§21).
+
+    Not `push(resend=True)`, and the difference matters. A resend rewrites every
+    content property, so a card whose title you fixed in Notion would revert —
+    the exact bug §12 exists to prevent. Only the three tag columns move here,
+    the same way `action == "status"` sends only the column that changed.
+
+    A row that has never been pushed is skipped rather than created: creating it
+    is push's job, and it will carry the tags along when it runs.
+
+    Returns how many pages were updated. Missing tag columns are dropped by
+    `fit`, so a board that has not been through `pkm notion setup` again gets a
+    no-op instead of a 400 on every card.
+    """
+    if not ids:
+        return 0
+    rows = [r for r in db.commitments_to_push(conn)
+            if int(r["id"]) in ids and r["external_id"]]
+    if not rows:
+        return 0
+
+    profile = board_profile()
+    known = set(profile.get("properties") or ())
+    if not any(prop in known for prop in TAG_PROPS.values()):
+        # Nothing to write to. Reporting zero is honest; inventing the columns
+        # here would be a schema change hidden inside a tagging run.
+        return 0
+
+    sent = 0
+    for row in rows:
+        payload = fit({prop: {"select": ({"name": row[axis]} if row[axis] else None)}
+                       for axis, prop in TAG_PROPS.items()}, profile)
+        if not payload:
+            continue
+        if dry_run:
+            sent += 1
+            continue
+        _request("PATCH", f"/pages/{row['external_id']}", {"properties": payload})
+        time.sleep(GAP)
+        sent += 1
+    return sent
 
 
 def push(conn: sqlite3.Connection, *, dry_run: bool = False,
@@ -629,6 +848,7 @@ def push(conn: sqlite3.Connection, *, dry_run: bool = False,
         properties = content_properties(row)
         if title != TITLE_PROP:
             properties[title] = properties.pop(TITLE_PROP)
+        properties = fit(properties, profile)
 
         existing = row["external_id"]
         moving = bool(force_status and int(row["id"]) in force_status)
@@ -845,7 +1065,8 @@ def pull(conn: sqlite3.Connection, *, dry_run: bool = False,
 
     stats = {"pages": len(pages), "changed": 0, "unchanged": 0, "orphaned": 0,
              "archived": 0, "unlinked": 0, "unreadable": 0, "moves": [],
-             "orphans": [], "forgotten": 0, "kept": [], "filed": 0, "unfiled": 0}
+             "orphans": [], "forgotten": 0, "kept": [], "filed": 0, "unfiled": 0,
+             "parked": 0, "unparked": 0}
 
     seen: set[int] = set()
     for page in pages:
@@ -893,6 +1114,28 @@ def pull(conn: sqlite3.Connection, *, dry_run: bool = False,
         # two apart (§18). Someone who files a card by hand should not have it
         # swept a second time, and someone who drags one back out should get the
         # full window again rather than watching it re-file itself.
+        # §22, and the same trick for the same reason: Someday aliases to `todo`
+        # on the way in, so only the option's *name* can tell a parked card from
+        # an ordinary one. Tracked on every open row rather than only on a change,
+        # because dragging between Not started and Someday is not a status change
+        # at all as far as `read_status` is concerned — both read `todo`.
+        if not dry_run and status != "done":
+            parked, was_parked = is_deferred(page), bool(row["deferred_at"])
+            if parked and not was_parked:
+                with db.transaction(conn):
+                    db.set_deferred(conn, cid)
+                    db.log_event(conn, "status", row["task"], commitment_id=cid,
+                                 detail=f"parked in {DEFERRED_OPTION}",
+                                 external_url=row["external_url"])
+                stats["parked"] += 1
+            elif was_parked and not parked:
+                with db.transaction(conn):
+                    db.clear_deferred(conn, cid)
+                    db.log_event(conn, "status", row["task"], commitment_id=cid,
+                                 detail=f"taken out of {DEFERRED_OPTION}",
+                                 external_url=row["external_url"])
+                stats["unparked"] += 1
+
         if not dry_run and status == "done":
             filed, was = is_archived(page), bool(row["archived_at"])
             if filed and not was:

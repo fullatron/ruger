@@ -174,6 +174,10 @@ nav { padding: var(--s1) var(--nav-pad); flex: 1; overflow-y: auto; }
 }
 .nav-item:hover { background: var(--hover); }
 .nav-item[aria-current="page"] { background: var(--hover-strong); color: var(--text); }
+/* The Notion item is an <a>, so it arrives underlined and box-sized differently
+   from its sibling buttons. Without these it sits a pixel off the shared left
+   edge that every other nav row lines up on. */
+a.nav-item { text-decoration: none; box-sizing: border-box; }
 /* 20px matches .ws-tile, so icon and tile share a left and right edge. */
 .nav-item .ico {
   width: 20px; flex: 0 0 20px; display: flex; align-items: center;
@@ -379,6 +383,19 @@ h1 {
 }
 .chip.person { background: var(--purple-bg); color: var(--purple); font-weight: 500; }
 .chip.person.theirs { background: var(--green-bg); color: var(--green); }
+/* §21 tags. Only `area` and a P0 get colour: area is the split that matters, and
+   an urgent card should be findable at a glance. `type` stays muted on purpose —
+   four more coloured chips per row turns a calm list into a paint chart, and the
+   thing you scan for stops standing out. No new colour tokens, so both themes
+   are covered by the pairs that already exist. */
+.chip.tag { background: var(--gray-chip); color: var(--text-2); }
+.chip.tag.area-work { background: var(--blue-bg); color: var(--blue); font-weight: 500; }
+.chip.tag.area-personal { background: var(--yellow-bg); color: var(--yellow); font-weight: 500; }
+.chip.tag.prio-P0 { background: var(--red-bg); color: var(--red); font-weight: 500; }
+.chip.tag.prio-P1 { background: var(--yellow-bg); color: var(--yellow); }
+/* §22. Parked work: real, but explicitly not now. Purple to match the Notion
+   option's colour, so the same task reads the same on both boards. */
+.chip.someday { background: var(--purple-bg); color: var(--purple); font-weight: 500; }
 .chip.date { font-variant-numeric: tabular-nums; }
 .chip.date.overdue { background: var(--red-bg); color: var(--red); font-weight: 500; }
 /* Repeats must draw the eye (a promise made three weeks running is the most
@@ -862,6 +879,15 @@ td.num {
       </button>
 
       <div class="nav-label">Workspace</div>
+      <!-- Where the list is actually worked (D9, §12). An <a> not a button: it
+           leaves the app, so it should middle-click and cmd-click like a link.
+           Hidden until /api/config says a database exists — a button that opens
+           nowhere is worse than no button. -->
+      <a class="nav-item" id="notion-link" href="#" target="_blank"
+         rel="noreferrer noopener" hidden>
+        <span class="ico" data-icon="external"></span> Notion board
+        <span class="count" id="c-pending"></span>
+      </a>
       <button class="nav-item" data-view="settings">
         <span class="ico" data-icon="gear"></span> Settings
       </button>
@@ -923,6 +949,9 @@ const ICONS = {
   sync: '<path d="M13.6 7a5.6 5.6 0 0 0-9.7-2.6L2 6.3M2.4 9a5.6 5.6 0 0 0 9.7 2.6L14 9.7"/><path d="M2 3v3.3h3.3M14 13V9.7h-3.3"/>',
   moon: '<path d="M13.2 9.6A5.6 5.6 0 0 1 6.4 2.8a5.6 5.6 0 1 0 6.8 6.8z"/>',
   file: '<path d="M9 1.8H4.6a1.2 1.2 0 0 0-1.2 1.2v10a1.2 1.2 0 0 0 1.2 1.2h6.8a1.2 1.2 0 0 0 1.2-1.2V5.2z"/><path d="M9 1.8v3.4h3.6"/>',
+  /* Leaves the app. The arrow points out of the box, which is the one convention
+     everybody already reads as "this opens elsewhere". */
+  external: '<path d="M9.4 2.6H13v3.6"/><path d="M13 2.6 8.2 7.4"/><path d="M12 9.6v2.6a1.2 1.2 0 0 1-1.2 1.2H3.8a1.2 1.2 0 0 1-1.2-1.2V5.2A1.2 1.2 0 0 1 3.8 4h2.6"/>',
 };
 
 function icon(name) {
@@ -1025,7 +1054,19 @@ const loadEvents = async () => {
   latestEvent = r.latest || 0;
 };
 const loadNotes  = async () => { NOTES = (await api("GET", "/api/notes")).notes || []; };
-const loadConfig = async () => { CONFIG = await api("GET", "/api/config"); };
+const loadConfig = async () => { CONFIG = await api("GET", "/api/config"); paintNotionLink(); };
+
+/* The sidebar link to where the list is actually worked (D9). Fetched at boot
+   rather than only when Settings opens, because the button has to be there
+   before you go looking for it — and left hidden when no database is configured,
+   since a link that opens nowhere is worse than no link at all. */
+function paintNotionLink() {
+  const el = $("#notion-link");
+  const url = (CONFIG && CONFIG.notion_url) || "";
+  if (!url) { el.hidden = true; return; }
+  el.href = url;
+  el.hidden = false;
+}
 const loadSource = async (id) => { SOURCE = await api("GET", `/api/notes/${id}`); };
 
 /* ---------- activity log (§12) ----------
@@ -1381,6 +1422,17 @@ function sourceHTML() {
   </div>`;
 }
 
+// §21. Chips for whichever axes are set, in reading order. An untagged task shows
+// nothing rather than three "none" chips: the absence is the signal that it needs
+// looking at, and filling the row with placeholders hides it.
+function tagChipsHTML(t) {
+  return [
+    t.area ? `<span class="chip tag area-${esc(t.area)}">${esc(t.area)}</span>` : "",
+    t.type ? `<span class="chip tag">${esc(t.type)}</span>` : "",
+    t.priority ? `<span class="chip tag prio-${esc(t.priority)}">${esc(t.priority)}</span>` : "",
+  ].join("");
+}
+
 function taskRowHTML(t) {
   const overdue = t.due_date && t.due_date < TODAY && t.status !== "done";
   const label = { todo: "To do", doing: "Doing", done: "Done" }[t.status];
@@ -1390,7 +1442,9 @@ function taskRowHTML(t) {
       <div class="t">${esc(t.task)}</div>
       <div class="props">
         <span class="chip person ${t.direction === "theirs" ? "theirs" : ""}">${t.direction === "mine" ? "Me" : esc(t.owner)}</span>
-        <span class="chip status-${esc(t.status)}">${label}</span>
+        ${t.deferred_at ? `<span class="chip someday">Someday</span>`
+                        : `<span class="chip status-${esc(t.status)}">${label}</span>`}
+        ${tagChipsHTML(t)}
         ${t.due_date ? `<span class="chip date ${overdue ? "overdue" : ""}">${overdue ? "Overdue · " : ""}${fmtDate(t.due_date)}</span>` : ""}
         ${t.mention_count > 1 ? `<span class="chip repeat">${t.mention_count}× raised</span>` : ""}
         ${t.origin === "manual" ? `<span class="chip">added by hand</span>` : ""}
@@ -1642,12 +1696,17 @@ function render() {
     view === "sources"  ? sourcesHTML() :
     view === "source"   ? sourceHTML()  : settingsHTML();
 
-  const open = TASKS.filter((t) => t.status !== "done").length;
+  // §22: parked work is not pending. Counting it here would put the number the
+  // Someday bucket exists to shrink straight back into the sidebar.
+  const open = TASKS.filter((t) => t.status !== "done" && !t.deferred_at).length;
   const overdue = TASKS.filter((t) => t.due_date && t.due_date < TODAY && t.status !== "done").length;
   const pushed = TASKS.filter((t) => t.external_url).length;
   $("#c-board").textContent = EVENTS.length || "";
   $("#c-src").textContent = NOTES.length || "";
   $("#ws-sub").textContent = overdue ? `${overdue} overdue` : "";
+  // What is still pending over there, so the link says whether it is worth
+  // clicking. Status is last-known-from-Notion, refreshed by the tick's pull.
+  $("#c-pending").textContent = open || "";
 
   // Counts are last-known-from-Notion, refreshed by `pkm pull` on every tick.
   $("#topbar-right").innerHTML = view === "board" && TASKS.length
@@ -2091,7 +2150,7 @@ if (params.get("theme") === "light") {
 const wanted = params.get("view");
 const wantedNote = params.get("note");
 
-Promise.all([loadTasks(), loadEvents()]).then(() => {
+Promise.all([loadTasks(), loadEvents(), loadConfig().catch(() => {})]).then(() => {
   if (wantedNote) return goto("source", Number(wantedNote));
   if (wanted && wanted !== "board" && PAGES[wanted]) return goto(wanted);
   render();

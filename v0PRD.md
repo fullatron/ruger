@@ -851,6 +851,234 @@ real note.
 
 ---
 
+## 20. Capture from the phone
+
+The capture box (§10) only exists where the laptop is. A task you think of on
+the train is a task you have to remember until you get home, which is the exact
+problem Ruger was built to stop. So: message a Telegram bot, and it lands on the
+board like anything else.
+
+This is a transport, not a feature. `pkm/connectors/telegram.py` hands the text
+to `capture.run` and answers with `capture.summarise`, so the capture prompt, the
+2-word quote floor, dedup, the log, the Notion push and the §11 router are all
+the same code. "Mark the deck one done" typed from a phone edits the card it
+names, because the router already handles that.
+
+### Nothing is hosted, and that is a decision
+
+Telegram offers `setWebhook`, which needs a public HTTPS endpoint, and
+`getUpdates`, which is a long poll. Ruger uses the poll. The webhook version
+would mean deploying a function, holding the bot token on a third party's disk,
+and *still* needing a queue between that function and this laptop's SQLite —
+which is polling with extra steps, an extra secret and a second copy of every
+task. The poll needs no public surface, no certificate and no account.
+
+The price is that nothing happens while the machine is asleep. Telegram queues
+undelivered updates for **24 hours**, so a message sent to a closed laptop is
+captured on wake and only lost past that. Buying more than that would mean a
+hosted piece writing to Notion directly, which would bypass extraction, dedup and
+the log — and under D2 a page created in Notion by hand is never adopted back, so
+it would not exist locally at all. The 24 hours is the better trade.
+
+### The offset is an acknowledgement
+
+`getUpdates(offset=N)` means *send me updates from N* and *forget everything
+below N*, in one call. Telegram will not offer those again. So the offset is
+committed to `connector_state` only after a message has been dealt with, and per
+message rather than per batch — a batch is however much piled up while the laptop
+slept, and a crash halfway through one must not replay the half that already made
+tasks.
+
+Three outcomes, and they are deliberately not the same:
+
+- **captured** — tasks are on the board. Acknowledged.
+- **deferred** — `capture.run` returned an error, almost always the provider.
+  Acknowledged anyway, because the note is already in the inbox and the next
+  `pkm sync` retries it. Replaying the message would extract the same note twice.
+- **held** — something unforeseen. *Not* acknowledged, and the batch stops so the
+  remaining messages keep their order. Worst case is one duplicate task; the
+  other choice loses a thought.
+
+### The allowlist fails closed
+
+A bot token is a bearer credential and anyone who finds the bot's handle can
+message it. Without `PKM_TELEGRAM_CHAT`, a stranger's text becomes a task and,
+worse, reaches the model. §5 does not help here — the quote check defends against
+a lying model, not a hostile note, and a stranger's sentence quoted verbatim
+passes it.
+
+So an empty allowlist **refuses to poll at all** rather than accepting everyone,
+and a message from an unlisted chat gets no reply: answering would confirm to
+whoever guessed the handle that the bot is live and attended. `pkm telegram
+--whoami` is the pairing step, and it acknowledges nothing — so the message you
+send to find your own chat id is still queued and gets captured once you are
+allowlisted.
+
+### Setup
+
+1. Message [@BotFather](https://t.me/botfather), `/newbot`, take the token.
+2. `PKM_TELEGRAM_TOKEN=…` in `.env`. It is a third secret, in `SECRET_KEYS`,
+   and there is no settings UI for it on purpose.
+3. `pkm telegram --whoami`, message the bot, run it again, put the id in
+   `PKM_TELEGRAM_CHAT=…`.
+4. `sh scripts/install-agents.sh` — `ai.ruger.telegram` installs only once both
+   are set, because a KeepAlive agent with no bot is a log full of one line.
+
+*Not in scope:* voice notes (D12 — Ruger stores no media and the model is
+text-only), inline buttons for marking things done (Notion owns status, D9), and
+group chats, which work but were not the point.
+
+---
+
+## 21. Tags, so the board can be one thing at a time
+
+Twenty-seven open tasks is a list you stop reading. Three axes, each holding at
+most one value, so it can be filtered down to one kind of work:
+
+| axis | values | for |
+|---|---|---|
+| `area` | `personal`, `work` | the split that matters most |
+| `type` | `content`, `research`, `ops`, `positioning` | breaking up the work pile |
+| `priority` | `P0`, `P1`, `P2` | only when the notes actually say so |
+
+Measured on the first real board: 23 work, 4 personal; ops 8, content 5,
+positioning 5, research 5; two P0s, both lifted out of task text that already
+said P0.
+
+**Account was considered and deliberately left out.** It is the strongest signal
+in the data — WealthAmp alone had 8 open tasks — but a fourth axis is a fourth
+column to maintain, and the meeting name already carries it on the card.
+
+### The vocabulary is closed, and that is the decision
+
+`pkm/prompts/tags.md` holds the list, and the model may only pick from it.
+Anything else `tags.normalise` returns as None.
+
+The alternative was free-form tags, and it fails in a specific way rather than
+vaguely: run a model over 27 tasks and you get `linkedin`, `LinkedIn` and
+`linkedin-post`, `research` and `market-research`, sixteen tags for twenty-seven
+tasks and most used once. Filtering on that is a second inbox.
+
+So the file is rendered into all three prompts at call time rather than pasted
+into them. The list the model is shown and the list the validator accepts are one
+list by construction, and adding a value is a one-line edit.
+
+- **A bad tag costs the tag, never the commitment.** An unknown value is dropped
+  to None and the task still lands. Losing real work to gain a label would be
+  the wrong trade in both directions.
+- **A near miss is not repaired.** `positioning-strategy` is not `positioning`.
+  Deciding it was would be inventing the answer, and it is the same rule
+  `parse_json_object` follows: a wrong answer stays wrong so it can be rejected.
+- **Precision beats recall, harder than it does for extraction.** A missing tag
+  is visible — the task sits in the untagged pile and gets fixed. A wrong tag
+  hides the task inside a filter you trust and is never seen again. So the
+  prompts say to return `null` rather than a best guess, and `null` is a
+  legitimate answer on every axis.
+- **`priority` comes from the text, never from tone.** A task that sounds urgent
+  because someone was animated is not P0, and a board where everything is P0 has
+  no priorities at all.
+
+### Backfilling, and why it does not use push
+
+`pkm tag`. One model call carries up to 25 tasks, because tagging a board one row
+at a time is a command nobody runs — the same reasoning as the duplicate judge
+sending every candidate at once. There is no quote to check, so it is fenced the
+way `instruct.py` is: only ids that were offered, only the three axes, every value
+through the vocabulary.
+
+`tagged_at` records that *something looked*, which is what makes the command free
+to re-run: a task the model deliberately left untagged is not re-asked, so a
+second run costs nothing rather than spending calls to produce the same nothing.
+`--only <ids>` is the escape hatch when the vocabulary changes underneath
+existing rows.
+
+The tags do **not** reach Notion through push. Push creates and does not
+overwrite (§12, D21) and these cards already existed, so `notion.send_tags`
+PATCHes just the three columns. A `push --resend` would rewrite every content
+property and revert anything renamed in Notion — far too high a price for a tag,
+and the same reason the status path sends only the column that moved.
+
+### Two traps met while building it
+
+- **An index over an added column cannot live in `schema.sql`.** That file is
+  executed before `db._ADDED_COLUMNS` runs its ALTERs, so on a database that
+  predates the column the `CREATE INDEX` raises "no such column" and takes every
+  later query with it. `db._ADDED_INDEXES` runs after.
+- **A new Notion property is a 400 on every card, not on one.** Push is
+  O(board), so pointing it at a database that has not been through
+  `pkm notion setup` again would fail the whole run. `notion.fit` drops any
+  property the profile does not have, so an un-upgraded board gets cards without
+  tags — the same trade `status_payload` makes: landing incomplete is
+  recoverable, never arriving is not.
+
+*Not in scope:* an account axis, more than one value per axis, tag-based views in
+the local board (it is a log, §12 — Notion is where the list is worked), and
+inferring priority from anything other than the words in the note.
+
+---
+
+## 22. Someday — work that is real but not now
+
+A third thing a task can be, besides waiting and being done: **parked**. Real
+work, no urgency, do it when the opportunity turns up. Selling a stock is the
+example that prompted it — it needs to stay on your mind without sitting in a
+to-do list you read every morning.
+
+The column is called **Someday**. GTD's term for exactly this bucket, one word so
+it fits a column header, and unambiguous about what it means. Not "Backlog":
+`STATUS_ALIASES` already folds that to todo, so the two would be
+indistinguishable on the way back in.
+
+- **Nothing Ruger creates is ever put there.** It is a bucket the human fills by
+  hand. That is a guarantee, not a convention: `status_payload` excludes it from
+  the alias fallback, and when it is the *only* to-do-ish option on a board the
+  function returns None and push omits Status entirely. A card in the default
+  column is recoverable; a card auto-parked on arrival is work that quietly
+  disappeared.
+- **Locally it is `todo` plus a `deferred_at` stamp**, not a fourth status. Same
+  reason as Archive: `commitments.status` has a CHECK and widening one means
+  rebuilding the table under a live database.
+- **It aliases to `todo` on the way in**, because parked work is still open work.
+  Without that, `pull` would count every parked card as `unreadable` forever —
+  the feature reporting itself as broken.
+- **So only the option's NAME can identify it**, and the membership check runs on
+  every open row rather than only when the status changes. Dragging a card from
+  "Not started" to "Someday" is not a status change at all as far as
+  `read_status` can see: both read `todo`.
+- **It is excluded from the to-do count, the overdue count and the board's
+  pending count.** This is the feature, not a detail. Counting parked work in the
+  number you check to decide what to do next would undo the bucket while
+  appearing to support it. And a date on something you explicitly decided to do
+  "whenever" is not a deadline — turning it red every morning is how a bucket
+  gets ignored.
+- **Dragging it back out restores it**, clearing the stamp, exactly as leaving
+  Archive restarts the done clock.
+
+### It really is the first column, and that is a new measurement
+
+§18 recorded that Notion accepts an options PATCH on a `status` property and
+silently ignores a `groups` PATCH, and concluded a new option lands wherever
+Notion decides. Measured 2026-08-10 against the same workspace, that is
+incomplete: **option order inside the options array IS honoured, including on a
+`status` property.** Sending the full list with Someday first put it first in the
+options array *and* first within the To-do group, which is what a board view
+columns by:
+
+```
+Someday │ Not started │ Archive │ In progress │ Done
+```
+
+What still cannot be done over the API is moving an option between *groups* —
+which is why Archive is stranded in To-do and has to be dragged into Complete by
+hand, once. So `ensure_deferred_option` reads the database back and reports the
+position it actually got, and says what to drag if it did not land first.
+
+*Not in scope:* parking from the local board (Notion owns status, D9), a
+per-task "review on" date, and any automatic promotion out of Someday — the
+whole point is that nothing moves it but you.
+
+---
+
 ## Build order
 
 | | | |
@@ -872,6 +1100,9 @@ real note.
 | **Step 15** | The archive (§18) | **done** |
 | **Step 16** | Slack — under discussion | not started |
 | **Step 17** | Try other providers and models against note #15 (§19) | not started |
+| **Step 18** | Capture from the phone over Telegram (§20) | **done** |
+| **Step 19** | Tags: area, type, priority (§21) | **done** |
+| **Step 20** | Someday: a parked bucket you fill by hand (§22) | **done** |
 
 Step 4 was always conditional on step 2 proving worth it. It has, so this is the
 next real piece of work — though `sync --push` plus paste-into-the-UI has made

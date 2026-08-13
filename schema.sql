@@ -93,9 +93,28 @@ CREATE TABLE IF NOT EXISTS commitments (
     external_url  TEXT,               -- clickable link back to that page
     pushed_at     TEXT,               -- when its content last went out
 
+    -- §21: the three tag axes, for focusing on a slice of the board. Each holds
+    -- at most one value from the vocabulary in pkm/prompts/tags.md, and NULL is
+    -- a legitimate answer — an untagged task is visible, a wrongly tagged one
+    -- hides inside a filter you trust.
+    --
+    -- Deliberately NO CHECK constraint. The vocabulary is a file a human edits,
+    -- and widening a SQLite CHECK means rebuilding the table under a live
+    -- database, so adding one value would be a migration instead of one line.
+    -- `tags.normalise` is the gate; the column just stores what it returned.
+    area          TEXT,               -- personal | work | NULL
+    type          TEXT,               -- content | research | ops | positioning | NULL
+    priority      TEXT,               -- P0 | P1 | P2 | NULL
+    tagged_at     TEXT,               -- when tags were last decided. NULL = never
+
     created_at    TEXT    NOT NULL,
     updated_at    TEXT    NOT NULL
 );
+
+-- NOTE: the index on `area` is NOT here. It cannot be: this file is executed
+-- before `db._ADDED_COLUMNS` runs its ALTERs, so on a database that predates the
+-- column the CREATE INDEX fails and every query after it dies. Indexes over
+-- added columns live in `db._ADDED_INDEXES`.
 
 -- The full history behind mention_count: what was said, when, by whom.
 -- Feeds the detail panel (§6). mentions/mention_count stay in sync with this.
@@ -153,6 +172,18 @@ CREATE TABLE IF NOT EXISTS extraction_drops (
     reason     TEXT    NOT NULL,
     payload    TEXT    NOT NULL,   -- the raw JSON object the model returned
     created_at TEXT    NOT NULL
+);
+
+-- Where a polling connector left off. Telegram is the first user: its
+-- getUpdates offset is not a bookmark but an ACKNOWLEDGEMENT — asking for
+-- updates from N tells Telegram to forget everything below N — so it has to be
+-- durable and it has to be written only after the message has been acted on.
+-- A file beside the code would not survive moving the checkout, and the repo
+-- already moved once for TCC.
+CREATE TABLE IF NOT EXISTS connector_state (
+    name       TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_commitments_status     ON commitments(status);

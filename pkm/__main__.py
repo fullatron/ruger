@@ -9,6 +9,8 @@
     python -m pkm doctor          check inbox, db, credentials
     python -m pkm status          board counts + whether the timer is alive
     python -m pkm capture "..."   one dictated line -> tasks -> Notion
+    python -m pkm telegram        capture from your phone (long poll, nothing hosted)
+    python -m pkm telegram --whoami   which chat ids may write to the board
 
     python -m pkm notion          who the token is, and what it can see
     python -m pkm notion setup    create (or adopt) the Notion database
@@ -32,22 +34,42 @@ def _w(text: str, width: int) -> str:
     return text if len(text) <= width else text[: width - 1] + "…"
 
 
-def print_table(conn) -> None:
+def print_table(conn, where: dict | None = None, open_only: bool = False) -> None:
+    from . import tags as tags_mod
+
     tasks = db.all_tasks(conn)
+    total = len(tasks)
     if not tasks:
         print("no commitments yet — an empty board is correct output, not a failure.")
         return
 
-    header = f"{'DIR':<6} {'OWNER':<12} {'DUE':<10} {'×':>3}  {'STATUS':<6} {'TASK':<52} MEETING"
+    # §21: filtering here is exact-match on a normalised value, so `--area WORK`
+    # works and `--area wrk` matches nothing rather than everything. An axis
+    # asked for with a value outside the vocabulary is reported by the caller.
+    for axis, wanted in (where or {}).items():
+        tasks = [t for t in tasks if (t[axis] or "") == wanted]
+    if open_only:
+        tasks = [t for t in tasks if t["status"] != "done"]
+
+    if not tasks:
+        asked = ", ".join(f"{a}={v}" for a, v in (where or {}).items())
+        print(f"nothing on the board matches {asked or 'that'} "
+              f"({total} commitments in total).")
+        return
+
+    header = (f"{'DIR':<6} {'OWNER':<12} {'DUE':<10} {'×':>3}  {'STATUS':<6} "
+              f"{'TASK':<44} {'TAGS':<28} MEETING")
     print(header)
     print("-" * len(header))
     for t in tasks:
         print(
             f"{t['direction']:<6} {_w(t['owner'], 12):<12} "
             f"{(t['due_date'] or '—'):<10} {t['mention_count']:>3}  "
-            f"{t['status']:<6} {_w(t['task'], 52):<52} {_w(t['meeting'], 30)}"
+            f"{t['status']:<6} {_w(t['task'], 44):<44} "
+            f"{_w(tags_mod.summarise(t) or '—', 28):<28} {_w(t['meeting'], 24)}"
         )
-    print(f"\n{len(tasks)} commitments "
+    shown = f"{len(tasks)} of {total}" if len(tasks) != total else str(total)
+    print(f"\n{shown} commitments "
           f"({sum(1 for t in tasks if t['direction'] == 'mine')} mine, "
           f"{sum(1 for t in tasks if t['direction'] == 'theirs')} theirs, "
           f"{sum(1 for t in tasks if t['mention_count'] > 1)} repeated)")
@@ -199,6 +221,19 @@ def notion_setup(parent: str = "", database: str = "", title: str = "") -> int:
                 print(f"  ! {got['note']}")
         except notion.NotionError as exc:
             print(f"  ! no archive column: {exc}")
+        # §22. The parked bucket, and it wants to be the first column — which the
+        # API may or may not be allowed to do, so this reports the position it
+        # actually got rather than assuming the request was honoured.
+        try:
+            got = notion.ensure_deferred_option(target)
+            print(f"parked column: “{got['option']}”"
+                  + (" (added)" if got["created"] else "")
+                  + (", first" if got["first"]
+                     else f", position {got['position']} of {len(got['options'])}"))
+            if got["note"]:
+                print(f"  ! {got['note']}")
+        except notion.NotionError as exc:
+            print(f"  ! no parked column: {exc}")
     else:
         parent_id = config.notion_id(parent) or config.NOTION_PARENT
         if not parent_id:
@@ -372,6 +407,15 @@ def doctor() -> None:
     if config.NOTION_TOKEN and not config.NOTION_DB:
         print("           ! no database yet: `pkm notion setup --parent <page url>`")
 
+    print()
+    print(f"telegram   {config.redact(config.TELEGRAM_TOKEN)}")
+    print(f"           allowed chats: "
+          f"{', '.join(str(c) for c in sorted(config.TELEGRAM_CHATS)) or '(none)'}")
+    if config.TELEGRAM_TOKEN and not config.TELEGRAM_CHATS:
+        print("           ! nobody may write to the board yet, so polling refuses "
+              "to start.")
+        print("             run: python -m pkm telegram --whoami")
+
     # Prove the provider actually constructs, without spending a call.
     try:
         from .providers import get_provider
@@ -431,7 +475,12 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument("--port", type=int)
     p_serve.add_argument("--host")
 
-    sub.add_parser("table", help="print the board as a table")
+    p_table = sub.add_parser("table", help="print the board as a table")
+    p_table.add_argument("--area", help="only this area (personal | work)")
+    p_table.add_argument("--type", help="only this type of work")
+    p_table.add_argument("--priority", help="only this priority")
+    p_table.add_argument("--open", action="store_true", dest="open_only",
+                         help="hide finished work")
     sub.add_parser("drops", help="show what the quote check rejected")
     sub.add_parser("doctor", help="check configuration")
 
@@ -471,6 +520,32 @@ def main(argv: list[str] | None = None) -> int:
     p_wispr.add_argument("--limit", type=int, help="only the most recent N")
     p_wispr.add_argument("--home", help="override the Wispr Flow data directory")
     p_wispr.add_argument("--inbox", help="override the inbox path")
+
+    p_tag = sub.add_parser(
+        "tag", help="tag existing tasks by area, type and priority (§21)")
+    p_tag.add_argument("--dry-run", action="store_true",
+                       help="print what it would tag, write nothing")
+    p_tag.add_argument("--limit", type=int, help="only the first N untagged")
+    p_tag.add_argument("--only", help="re-tag these ids even if already decided (comma separated)")
+    p_tag.add_argument("--include-done", action="store_true",
+                       help="also tag finished tasks (default is open work only)")
+    p_tag.add_argument("--no-push", action="store_true",
+                       help="do not send the tags to Notion")
+    p_tag.add_argument("--setup", action="store_true",
+                       help="add the Area/Type/Priority columns to Notion first")
+    p_tag.add_argument("--counts", action="store_true",
+                       help="just show how the open board breaks down")
+
+    p_tg = sub.add_parser(
+        "telegram", help="capture tasks from a Telegram bot (long-poll, nothing hosted)")
+    p_tg.add_argument("--once", action="store_true",
+                      help="one getUpdates cycle, then exit")
+    p_tg.add_argument("--whoami", action="store_true",
+                      help="print the bot and the chat ids that have messaged it")
+    p_tg.add_argument("--no-push", action="store_true",
+                      help="extract only, leave it for the next push")
+    p_tg.add_argument("--timeout", type=int,
+                      help="long-poll seconds (default 30)")
 
     p_models = sub.add_parser("models", help="list models your endpoint serves")
     p_models.add_argument("pattern", nargs="?", default="", help="filter substring")
@@ -593,6 +668,110 @@ def main(argv: list[str] | None = None) -> int:
             print("\nnow run: .venv/bin/python -m pkm sync --push")
         return 0
 
+    if cmd == "tag":
+        from . import tagger, tags
+
+        if args.counts:
+            with closing(db.connect()) as conn:
+                for axis in tags.AXES:
+                    print(axis)
+                    for value, n in db.tag_counts(conn, axis):
+                        print(f"  {value or '(untagged)':14} {n}")
+                    print()
+            return 0
+
+        if args.setup:
+            from .connectors import notion
+
+            try:
+                added = notion.ensure_schema(config.NOTION_DB)
+            except notion.NotionError as exc:
+                print(f"! {exc}")
+                return 1
+            print("Notion columns added: "
+                  + (", ".join(added) if added else "none, the board already fits"))
+
+        only = None
+        if args.only:
+            try:
+                only = {int(p) for p in args.only.replace(" ", "").split(",") if p}
+            except ValueError:
+                print(f"! --only takes commitment ids, got {args.only!r}")
+                return 1
+
+        with closing(db.connect()) as conn:
+            stats = tagger.run(conn, dry_run=args.dry_run, limit=args.limit,
+                               only=only, include_done=args.include_done,
+                               push=not args.no_push)
+
+        if not stats["considered"]:
+            print("every open task already has tags decided. "
+                  "`--only <ids>` re-decides specific ones.")
+            return 0
+
+        verb = "would tag" if args.dry_run else "tagged"
+        for change in stats["changes"]:
+            line = tags.summarise(change) or "(no tag fits)"
+            print(f"  {change['id']:>4}  {_w(change['task'], 52):54} {line}")
+        print()
+        print(f"{verb}: {tagger.summarise(stats)}")
+        for note in stats["refused"][:10]:
+            print(f"  refused {note}")
+        if stats["pushed"]:
+            print(f"  {stats['pushed']} Notion card(s) updated with tags only")
+        if stats["push_error"]:
+            print(f"  ! Notion: {stats['push_error']}")
+            print("    the tags are on the local board; run `pkm tag --only …` again later")
+        if stats["error"]:
+            print(f"  ! {stats['error']}")
+            return 1
+        return 0
+
+    if cmd == "telegram":
+        from .connectors import telegram
+
+        if args.whoami:
+            try:
+                found = telegram.whoami()
+            except telegram.TelegramError as exc:
+                print(f"! {exc}")
+                return 1
+            print(f"bot        @{found['bot']}")
+            allowed = config.TELEGRAM_CHATS
+            print(f"allowed    {', '.join(str(c) for c in sorted(allowed)) or '(nobody yet)'}")
+            if not found["chats"]:
+                print("\nnobody has messaged the bot yet. Send it anything from your "
+                      "phone, then run this again.")
+                return 0
+            print("\nwaiting to be read:")
+            for chat in found["chats"]:
+                mark = "allowed" if chat["chat_id"] in allowed else "NOT allowed"
+                print(f"  {chat['chat_id']}  {chat['who']}  "
+                      f"{chat['messages']} message(s)  [{mark}]")
+                if chat["sample"]:
+                    print(f"    “{chat['sample']}”")
+            print("\nNothing was acknowledged, so those messages are still queued. "
+                  "Put your id in .env as PKM_TELEGRAM_CHAT=… and they will be "
+                  "captured on the next run.")
+            return 0
+
+        with closing(db.connect()) as conn:
+            try:
+                totals = telegram.run(conn, push=not args.no_push, once=args.once,
+                                      timeout=args.timeout,
+                                      report=lambda line: print(line, flush=True))
+            except telegram.TelegramError as exc:
+                print(f"! {exc}")
+                return 1
+            except KeyboardInterrupt:
+                print("\nstopped.")
+                return 0
+        if totals:
+            print(f"{totals['received']} update(s): {totals['captured']} captured, "
+                  f"{totals['ignored']} ignored, {totals['deferred']} left for the "
+                  f"next sync, {totals['held']} held for retry")
+        return 0
+
     if cmd == "capture":
         from . import capture as capture_mod
 
@@ -702,8 +881,22 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if cmd == "table":
+        from . import tags as tags_mod
+
+        where = {}
+        for axis in tags_mod.AXES:
+            asked = getattr(args, axis, None)
+            if not asked:
+                continue
+            value = tags_mod.normalise(axis, asked)
+            if value is None:
+                print(f"! {asked!r} is not a valid {axis}. Try: "
+                      + ", ".join(tags_mod.values(axis)))
+                return 1
+            where[axis] = value
+
         with closing(db.connect()) as conn:
-            print_table(conn)
+            print_table(conn, where, open_only=args.open_only)
         return 0
 
     if cmd == "drops":

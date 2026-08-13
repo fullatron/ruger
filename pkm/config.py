@@ -111,6 +111,7 @@ def reload() -> None:
     global PROVIDER, BASE_URL, MODEL, API_KEY, CONTEXT_LENGTH
     global DEDUP_THRESHOLD, SERVER_HOST, SERVER_PORT, ARCHIVE_AFTER_DAYS
     global NOTION_TOKEN, NOTION_DB, NOTION_PARENT
+    global TELEGRAM_TOKEN, TELEGRAM_CHATS, TELEGRAM_POLL_SECONDS
 
     _FILE_ENV = _load_env_file(ENV_FILE)
 
@@ -172,6 +173,38 @@ def reload() -> None:
     # Where `pkm notion setup` is allowed to create the database.
     NOTION_PARENT = notion_id(env("PKM_NOTION_PARENT"))
 
+    # §20: capture from the phone. A third secret, because a bot token is a
+    # third thing — it can read and answer your chat, which neither of the
+    # others can.
+    TELEGRAM_TOKEN = env("PKM_TELEGRAM_TOKEN") or ""
+    # Who is allowed to write to your board. A bot token is discoverable and
+    # anyone who finds the bot can message it, so this fails CLOSED: empty means
+    # nobody, never everybody. `pkm telegram --whoami` prints the id to put here.
+    TELEGRAM_CHATS = chat_ids(env("PKM_TELEGRAM_CHAT"))
+    try:
+        TELEGRAM_POLL_SECONDS = max(0, int(env("PKM_TELEGRAM_POLL", "30")))
+    except ValueError:
+        TELEGRAM_POLL_SECONDS = 30
+
+
+def chat_ids(value: str | None) -> set[int]:
+    """Parse a comma-separated allowlist. Anything unreadable is left out.
+
+    Silently dropping a malformed id is right here: the failure mode of keeping
+    it is a stranger's chat matching by accident, and the failure mode of
+    dropping it is your own message being ignored, which you notice at once.
+    """
+    out: set[int] = set()
+    for part in str(value or "").replace(";", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            out.add(int(part))
+        except ValueError:
+            continue
+    return out
+
 
 _H = "[0-9a-fA-F]"
 _DASHED = re.compile(f"{_H}{{8}}-{_H}{{4}}-{_H}{{4}}-{_H}{{4}}-{_H}{{12}}")
@@ -199,6 +232,18 @@ def notion_id(value: str | None) -> str:
 
     raw = max(found)[1].replace("-", "").lower()
     return f"{raw[0:8]}-{raw[8:12]}-{raw[12:16]}-{raw[16:20]}-{raw[20:32]}"
+
+
+def notion_url(database_id: str | None = None) -> str:
+    """A clickable link to the Notion database, or "" when there is none.
+
+    Notion accepts the bare 32-character id in a path and redirects to the real
+    workspace URL, so this needs no extra API call — which matters because the
+    board sidebar and the menu bar both want the link and neither should have to
+    talk to Notion to draw a button.
+    """
+    raw = (notion_id(database_id) if database_id else NOTION_DB).replace("-", "")
+    return f"https://www.notion.so/{raw}" if raw else ""
 
 
 def redact(secret: str | None) -> str:
