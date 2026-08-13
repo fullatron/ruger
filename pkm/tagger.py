@@ -151,13 +151,28 @@ def ask(rows, *, provider=None) -> dict:
 
 def run(conn: sqlite3.Connection, *, dry_run: bool = False, limit: int | None = None,
         only: set[int] | None = None, include_done: bool = False,
-        ask_fn=None, push: bool = True) -> dict:
+        ask_fn=None, push: bool = True, retag: bool = False,
+        axes: set[str] | None = None) -> dict:
     """Tag every commitment nothing has decided tags for yet.
 
     `only` re-tags specific ids even when they already carry a stamp, which is the
     escape hatch for a vocabulary that changed underneath existing rows.
+
+    `retag` is that escape hatch for the whole board, and adding an AXIS is what
+    needs it (§26): every row already carries a `tagged_at`, so the ordinary run
+    would report "every task already has tags decided" and leave the new axis empty
+    on every card.
+
+    `axes` narrows what is WRITTEN — not what is asked, since the model reads the
+    task once and answering four axes costs no more than one. Filling in a newly
+    added axis across a board that is already tagged is the case it exists for: a
+    blanket re-tag would also re-decide `area` and `type` on every row, including
+    the ones a person set by hand, and quietly overwrite them. `set_tags` only
+    writes the keys it is given, so this stays surgical.
     """
-    if only:
+    if retag:
+        rows = _all_rows(conn, include_done)
+    elif only:
         rows = [r for r in _all_rows(conn, include_done) if int(r["id"]) in only]
     else:
         rows = db.commitments_needing_tags(conn, include_done=include_done)
@@ -196,13 +211,16 @@ def run(conn: sqlite3.Connection, *, dry_run: bool = False, limit: int | None = 
                 changes.append({"id": int(row["id"]), "task": row["task"],
                                 **{axis: None for axis in tags.AXES}})
 
+        writing = tuple(a for a in tags.AXES if not axes or a in axes)
         for change in changes:
-            got = {axis: change[axis] for axis in tags.AXES}
+            got = {axis: change[axis] for axis in writing}
             if any(got.values()):
                 stats["tagged"] += 1
             else:
                 stats["untagged"] += 1
-            stats["changes"].append(change)
+            # Only what is actually being written, so a `--axis` run does not
+            # print `area` and `type` values it is going to leave alone.
+            stats["changes"].append({"id": change["id"], "task": change["task"], **got})
             if dry_run:
                 continue
             with db.transaction(conn):
@@ -236,7 +254,7 @@ def _stamp(conn: sqlite3.Connection, commitment_id: int, values: dict) -> None:
 def _all_rows(conn: sqlite3.Connection, include_done: bool) -> list[sqlite3.Row]:
     clause = "" if include_done else " WHERE c.status != 'done'"
     return conn.execute(
-        f"""SELECT c.id, c.task, c.area, c.type, c.priority,
+        f"""SELECT c.id, c.task, c.area, c.type, c.priority, c.project,
                    e.title AS meeting, e.kind
               FROM commitments c JOIN episodes e ON e.id = c.episode_id{clause}
           ORDER BY c.id"""

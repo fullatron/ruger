@@ -26,7 +26,7 @@ import sys
 from contextlib import closing
 from pathlib import Path
 
-from . import config, db, server, sync
+from . import config, db, episodes, server, sync
 
 
 def _w(text: str, width: int) -> str:
@@ -234,6 +234,17 @@ def notion_setup(parent: str = "", database: str = "", title: str = "") -> int:
                 print(f"  ! {got['note']}")
         except notion.NotionError as exc:
             print(f"  ! no parked column: {exc}")
+        # §23. Somebody else's promises need a column of their own before push
+        # can open them anywhere but next to your work.
+        try:
+            got = notion.ensure_dependency_option(target)
+            print(f"dependency column: “{got['option']}”"
+                  + (" (added)" if got["created"] else "")
+                  + f", position {got['position']} of {len(got['options'])}")
+            if got["note"]:
+                print(f"  ! {got['note']}")
+        except notion.NotionError as exc:
+            print(f"  ! no dependency column: {exc}")
     else:
         parent_id = config.notion_id(parent) or config.NOTION_PARENT
         if not parent_id:
@@ -258,6 +269,8 @@ def notion_setup(parent: str = "", database: str = "", title: str = "") -> int:
 
 
 def report_push(stats: dict, dry_run: bool) -> None:
+    from .connectors import notion
+
     if not stats["total"]:
         print("no commitments to push yet.")
         return
@@ -272,14 +285,22 @@ def report_push(stats: dict, dry_run: bool) -> None:
         for item in planned:
             verb = {"create": "CREATE", "resend": "RESEND"}.get(item["action"], "status")
             print(f"  {verb:<6} {_w(item['task'], 56):<56} "
-                  f"{_w(item['owner'], 12):<12} {item['due_date'] or '—'}")
+                  f"{_w(item['owner'], 12):<12} {item['due_date'] or '—'}"
+                  + ("  → dependency" if item.get("dependency") else ""))
+        going = sum(1 for i in planned if i.get("dependency"))
         print(f"\n{stats['created']} new page(s), {stats['updated']} existing "
               f"page(s) touched, {skipped} left alone. Nothing was sent.")
+        if going:
+            print(f"{going} of them would open under "
+                  f"“{notion.DEPENDENCY_OPTION}” — somebody else's promise (§23).")
         return
 
     print(f"{stats['created']} page(s) created, {stats['updated']} updated, "
           f"{skipped} left alone (Notion owns them)"
           + (f", {stats['failed']} failed" if stats["failed"] else ""))
+    if stats.get("filed"):
+        print(f"  {stats['filed']} opened under “{notion.DEPENDENCY_OPTION}” "
+              f"rather than next to your own work (§23)")
     for err in stats["errors"]:
         print(f"  ! {err}")
 
@@ -338,6 +359,115 @@ def report_archive(stats: dict, dry_run: bool) -> None:
           + (f", {stats['failed']} failed" if stats["failed"] else ""))
     for err in stats["errors"]:
         print(f"  ! {err}")
+
+
+def report_depends(stats: dict, dry_run: bool) -> None:
+    if not stats["candidates"]:
+        print("nothing of somebody else's is sitting in your column. Nothing to file.")
+        return
+    if not stats["ready"]:
+        print(f"! {stats['note']}")
+        return
+
+    for item in stats["moved"]:
+        print(f"  → {stats['option'] or 'Dependency':<11} {_w(item['task'], 52):<52} "
+              f"{_w(item['owner'] or 'someone else', 14)}")
+    if dry_run:
+        print(f"\n{stats['candidates']} card(s) would move to "
+              f"“{stats['option']}”. Nothing was sent.")
+        return
+    print(f"\n{stats['filed']} card(s) filed under “{stats['option']}”"
+          + (f", {stats['failed']} failed" if stats["failed"] else ""))
+    for err in stats["errors"]:
+        print(f"  ! {err}")
+
+
+def provenance_backfill(dry_run: bool, limit: int | None = None,
+                        local_only: bool = False, tidy: bool = False) -> int:
+    """§24, in three steps: fill the notes, ingest them, then tell Notion.
+
+    Wispr's own notes get their timestamps written back into the inbox file, an
+    ordinary ingest carries every note's provenance into `episodes`, and only then
+    is anything sent — so the local board is right even if Notion is down.
+    """
+    from .connectors import notion, wispr
+
+    print("1. Wispr notes in the inbox get their real clock times:")
+    try:
+        got = wispr.backfill_notes(dry_run=dry_run)
+        verb = "would gain" if dry_run else "gained"
+        print(f"   {got['notes']} Wispr note(s): {len(got['files'])} {verb} a "
+              f"timestamp, {got['already']} already had one")
+        for item in got["files"][:6]:
+            print(f"     {item['captured_at']}  {item['file'][:52]}")
+        if len(got["files"]) > 6:
+            print(f"     … and {len(got['files']) - 6} more")
+        for name in got["unknown"]:
+            print(f"   ! Wispr no longer has {name}, so it keeps its date only")
+    except wispr.WisprError as exc:
+        # Not fatal: captures carry their own time in the id, so the rest of the
+        # backfill is still worth running.
+        print(f"   ! {exc}")
+
+    print("\n2. ingest, so the notes reach the episodes:")
+    with closing(db.connect()) as conn:
+        stats = episodes.ingest_inbox(conn)
+        print(f"   {stats['files']} file(s) read, {stats['episodes_new']} new "
+              f"episode(s), {stats['episodes_changed']} changed")
+        for problem in stats["problems"][:5]:
+            print(f"   ! {problem}")
+
+        counted = conn.execute(
+            """SELECT SUM(captured_at IS NOT NULL) AS timed,
+                      SUM(via IS NOT NULL) AS routed, COUNT(*) AS n FROM episodes"""
+        ).fetchone()
+        print(f"   {counted['timed'] or 0} of {counted['n']} note(s) now carry a "
+              f"clock time, {counted['routed'] or 0} carry a route")
+
+        if local_only:
+            print("\nlocal only, so nothing was sent to Notion.")
+            return 0
+
+        print("\n3. Notion, with a PATCH of only these two fields:")
+        try:
+            sent = notion.send_provenance(conn, dry_run=dry_run, limit=limit)
+        except notion.NotionError as exc:
+            print(f"   ! {exc}")
+            return 1
+
+    for item in sent["changed"][:12]:
+        print(f"   {_w(item['when'], 30):<30} {_w(item['via'], 22):<22} "
+              f"{_w(item['task'], 34)}")
+    if len(sent["changed"]) > 12:
+        print(f"   … and {len(sent['changed']) - 12} more")
+    if dry_run:
+        print(f"\n{len(sent['changed'])} card(s) would be updated. Nothing was sent.")
+    else:
+        print(f"\n{sent['sent']} card(s) updated"
+              + (f", {sent['failed']} failed" if sent["failed"] else ""))
+        for err in sent["errors"]:
+            print(f"  ! {err}")
+
+    # A rename leaves the old option behind, still offered by every filter
+    # dropdown with nothing in it. Reported always, removed only when asked.
+    try:
+        found = notion.stale_source_options()
+    except notion.NotionError as exc:
+        print(f"  ! could not check the Source options: {exc}")
+        return 1 if sent["failed"] else 0
+
+    if found["stale"]:
+        print(f"\n{len(found['stale'])} empty Source option(s) left over: "
+              f"{', '.join(found['stale'])}")
+        if tidy and not dry_run:
+            gone = notion.drop_source_options(set(found["stale"]))
+            print(f"   removed {', '.join(gone) or 'nothing'}")
+        else:
+            print("   nothing is in them. Re-run with --tidy to remove them.")
+    for name in found["kept"]:
+        print(f"  ! “{name}” is not a route Ruger writes, and "
+              f"{found['held'][name]} card(s) still sit in it — left alone")
+    return 1 if sent["failed"] else 0
 
 
 def doctor() -> None:
@@ -469,6 +599,25 @@ def main(argv: list[str] | None = None) -> int:
     p_archive.add_argument("--setup", action="store_true",
                            help="add the Archive option to the Notion Status column")
 
+    p_prov = sub.add_parser(
+        "provenance",
+        help="backfill when each note was captured and where it came from (§24)")
+    p_prov.add_argument("--dry-run", action="store_true",
+                        help="print, write and send nothing")
+    p_prov.add_argument("--local-only", action="store_true",
+                        help="fill the notes and the database, leave Notion alone")
+    p_prov.add_argument("--limit", type=int, help="only the first N cards")
+    p_prov.add_argument("--tidy", action="store_true",
+                        help="also delete Source options left empty by a rename")
+
+    p_depends = sub.add_parser(
+        "depends", help="file somebody else's promises under Dependency")
+    p_depends.add_argument("--dry-run", action="store_true",
+                           help="print, move nothing")
+    p_depends.add_argument("--setup", action="store_true",
+                           help="add the Dependency option to the Notion Status column")
+    p_depends.add_argument("--limit", type=int, help="only the first N")
+
     sub.add_parser("unlink", help="forget every Notion page id (next push recreates)")
 
     p_serve = sub.add_parser("serve", help="serve the board")
@@ -479,6 +628,7 @@ def main(argv: list[str] | None = None) -> int:
     p_table.add_argument("--area", help="only this area (personal | work)")
     p_table.add_argument("--type", help="only this type of work")
     p_table.add_argument("--priority", help="only this priority")
+    p_table.add_argument("--project", help="only this project (§26)")
     p_table.add_argument("--open", action="store_true", dest="open_only",
                          help="hide finished work")
     sub.add_parser("drops", help="show what the quote check rejected")
@@ -492,6 +642,12 @@ def main(argv: list[str] | None = None) -> int:
     p_capture.add_argument("--notify", action="store_true",
                            help="report through a macOS notification (for the menu bar)")
     p_capture.add_argument("--json", action="store_true", help="machine-readable")
+    # §24. Which box this came from. The menu bar and the SwiftBar plugin pass
+    # `menubar`; Telegram passes its own; a terminal default of `cli` is honest
+    # rather than flattering, because a card claiming "Menu bar" for something
+    # typed here would be a fact nobody established.
+    p_capture.add_argument("--via", default="cli",
+                           help="where it was captured (menubar | board | cli)")
     p_capture.add_argument("--create", dest="mode", action="store_const", const="create",
                            help="skip the router: treat it as new work")
     p_capture.add_argument("--command", dest="mode", action="store_const", const="command",
@@ -503,6 +659,11 @@ def main(argv: list[str] | None = None) -> int:
                           help="merge them (default is to print and change nothing)")
     p_dedupe.add_argument("--archive", action="store_true",
                           help="also archive the duplicate's Notion page")
+    p_dedupe.add_argument("--only", default="",
+                          help="merge just these pairs, as keep:drop,keep:drop")
+    p_dedupe.add_argument("--notes", action="store_true",
+                          help="only pairs inside ONE note, finished ones included "
+                               "— the §25 repair for a note extracted twice")
 
     p_status = sub.add_parser("status", help="board counts and whether the timer is alive")
     p_status.add_argument("--json", action="store_true", help="machine-readable")
@@ -527,12 +688,19 @@ def main(argv: list[str] | None = None) -> int:
                        help="print what it would tag, write nothing")
     p_tag.add_argument("--limit", type=int, help="only the first N untagged")
     p_tag.add_argument("--only", help="re-tag these ids even if already decided (comma separated)")
+    p_tag.add_argument("--axis", action="append", dest="axes", default=None,
+                       help="write only this axis, leaving the others alone "
+                            "(repeatable; use with --retag to fill in a new one)")
+    p_tag.add_argument("--retag", action="store_true",
+                       help="re-decide every task, for when an axis or the "
+                            "vocabulary changed (§26)")
     p_tag.add_argument("--include-done", action="store_true",
                        help="also tag finished tasks (default is open work only)")
     p_tag.add_argument("--no-push", action="store_true",
                        help="do not send the tags to Notion")
     p_tag.add_argument("--setup", action="store_true",
-                       help="add the Area/Type/Priority columns to Notion first")
+                       help="add the tag columns to Notion first "
+                            "(Area, Type, Priority, Project)")
     p_tag.add_argument("--counts", action="store_true",
                        help="just show how the open board breaks down")
 
@@ -637,6 +805,35 @@ def main(argv: list[str] | None = None) -> int:
             report_archive(stats, args.dry_run)
         return 1 if stats["failed"] or not stats["ready"] else 0
 
+    if cmd == "provenance":
+        return provenance_backfill(args.dry_run, limit=args.limit,
+                                   local_only=args.local_only, tidy=args.tidy)
+
+    if cmd == "depends":
+        from .connectors import notion
+
+        try:
+            if args.setup:
+                got = notion.ensure_dependency_option()
+                print(f"{'added' if got['created'] else 'already there'}: "
+                      f"“{got['option']}” on the {got['property']} column, "
+                      f"position {got['position']} of {len(got['options'])}")
+                if got["note"]:
+                    print(f"  ! {got['note']}")
+        except notion.NotionError as exc:
+            print(f"! {exc}")
+            return 1
+
+        with closing(db.connect()) as conn:
+            try:
+                stats = notion.file_dependencies(conn, dry_run=args.dry_run,
+                                                 limit=args.limit)
+            except notion.NotionError as exc:
+                print(f"! {exc}")
+                return 1
+            report_depends(stats, args.dry_run)
+        return 1 if stats["failed"] or not stats["ready"] else 0
+
     if cmd == "unlink":
         with closing(db.connect()) as conn:
             with db.transaction(conn):
@@ -648,9 +845,12 @@ def main(argv: list[str] | None = None) -> int:
         from .connectors import wispr
 
         try:
+            with closing(db.connect()) as conn:
+                ignore = db.ignored_notes(conn)
             stats = wispr.export(wispr_home=args.home, inbox=Path(args.inbox)
                                  if args.inbox else None,
-                                 limit=args.limit, dry_run=args.dry_run)
+                                 limit=args.limit, dry_run=args.dry_run,
+                                 ignore=ignore)
         except wispr.WisprError as exc:
             print(f"! {exc}")
             return 1
@@ -664,6 +864,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  removed stale {name} (same meeting, retitled)")
         for problem in stats["skipped"]:
             print(f"  skipped {problem}")
+        # §27. Said out loud on every run: a recording Wispr still holds and Ruger
+        # deliberately will not import is exactly the state that looks like a bug
+        # in a month. `pkm notes --restore <id>` is the way back.
+        for name in stats.get("ignored") or []:
+            print(f"  left out, deleted from the board earlier: {name}")
         if stats["written"] and not args.dry_run:
             print("\nnow run: .venv/bin/python -m pkm sync --push")
         return 0
@@ -702,11 +907,14 @@ def main(argv: list[str] | None = None) -> int:
         with closing(db.connect()) as conn:
             stats = tagger.run(conn, dry_run=args.dry_run, limit=args.limit,
                                only=only, include_done=args.include_done,
-                               push=not args.no_push)
+                               push=not args.no_push,
+                               retag=getattr(args, "retag", False),
+                               axes=set(args.axes) if getattr(args, "axes", None)
+                               else None)
 
         if not stats["considered"]:
             print("every open task already has tags decided. "
-                  "`--only <ids>` re-decides specific ones.")
+                  "`--only <ids>` re-decides specific ones, `--retag` all of them.")
             return 0
 
         verb = "would tag" if args.dry_run else "tagged"
@@ -778,7 +986,8 @@ def main(argv: list[str] | None = None) -> int:
         text = " ".join(args.text).strip() if args.text else sys.stdin.read()
         try:
             result = capture_mod.run(text, push=not args.no_push,
-                                     mode=getattr(args, "mode", None) or "auto")
+                                     mode=getattr(args, "mode", None) or "auto",
+                                     via=getattr(args, "via", None))
         except capture_mod.CaptureError as exc:
             result = {"error": str(exc), "tasks": [], "merged": 0, "dropped": 0,
                       "pushed": 0}
@@ -822,10 +1031,34 @@ def main(argv: list[str] | None = None) -> int:
         from . import similar
 
         with closing(db.connect()) as conn:
-            found = similar.review(conn)
+            found = similar.review(conn, include_done=args.notes,
+                                   same_note_only=args.notes)
             if not found:
-                print("no duplicate commitments found among the open ones.")
+                print("no duplicate commitments found"
+                      + (" inside a single note." if args.notes else " among the open ones."))
                 return 0
+
+            # §25. `--only 91:105,90:103` narrows a sweep to the pairs a person
+            # actually approved. A duplicate is cheap to see and expensive to
+            # merge wrongly, so the whole sweep is never the default action.
+            wanted = set()
+            for chunk in (getattr(args, "only", "") or "").replace(" ", "").split(","):
+                if not chunk:
+                    continue
+                try:
+                    a, b = (int(x) for x in chunk.split(":", 1))
+                except ValueError:
+                    print(f"! could not read {chunk!r} — use keep:drop, e.g. 91:105")
+                    return 1
+                wanted.add((a, b))
+            if wanted:
+                found = [p for p in found
+                         if (int(p["keep"]["id"]), int(p["drop"]["id"])) in wanted
+                         or (int(p["drop"]["id"]), int(p["keep"]["id"])) in wanted]
+                if not found:
+                    print("none of those pairs is in the sweep. Run without --only "
+                          "to see what it found.")
+                    return 1
 
             print(f"{len(found)} pair(s) look like the same job:\n")
             for pair in found:
@@ -833,10 +1066,19 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  keep  #{keep['id']:<4} {_w(keep['task'], 60)}")
                 print(f"  merge #{drop['id']:<4} {_w(drop['task'], 60)}")
                 print(f"        {pair['how']} · overlap {pair['score']:.2f} · {pair['why']}")
+                if pair.get("same_note"):
+                    print(f"        both from note {pair['keep']['episode_id']}, "
+                          f"extracted twice")
+                if pair.get("owner_differs"):
+                    # Never silent: folding somebody else's promise into yours
+                    # would hide a dependency (§23) inside your own work.
+                    print(f"        ! different owners: “{pair['keep']['owner']}” "
+                          f"keeps it, “{pair['drop']['owner']}” is merged away")
                 print()
 
             if not args.apply:
-                print("nothing changed. Re-run with --apply to merge them.")
+                print("nothing changed. Re-run with --apply to merge them, or "
+                      "--apply --only keep:drop for the ones you agree with.")
                 return 0
 
             merged, archived = 0, 0

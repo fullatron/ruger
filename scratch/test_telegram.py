@@ -155,8 +155,8 @@ def main():
         stats = telegram.poll_once(
             conn, push=False, chats={MINE}, updates_fn=bot.updates,
             send_fn=bot.send,
-            capture_fn=lambda text, conn=None, push=True: capture.run(
-                text, conn=conn, push=False, mode="create",
+            capture_fn=lambda text, conn=None, push=True, via=None: capture.run(
+                text, conn=conn, push=False, mode="create", via=via,
                 extract_fn=extract_of("remind me to send Maya the signed invoice 1041",
                                       "Send Maya the signed invoice 1041")))
 
@@ -170,6 +170,17 @@ def main():
               "Send Maya the signed invoice 1041")
         check("the evidence is the message itself", rows[0]["quote"],
               "remind me to send Maya the signed invoice 1041")
+
+        # §24. The transport is the only thing that knows this came from a phone:
+        # every other line of the path is shared with the menu bar dialog, so
+        # without `via` a card cannot say which box the words were typed into.
+        note = next(iter((TMP / "inbox").glob("*.md")))
+        check("the note records the route", "via: telegram" in
+              note.read_text(encoding="utf-8"), True)
+        episode = conn.execute("SELECT via, captured_at FROM episodes").fetchone()
+        check("and so does the episode", episode["via"], "telegram")
+        check("with the clock time, not just a date",
+              len(episode["captured_at"] or "") > 10, True)
 
         check("the sender got one reply", len(bot.sent), 1)
         check("in their own chat", bot.sent[0][0], MINE)
@@ -226,8 +237,8 @@ def main():
         stats = telegram.poll_once(
             conn, push=False, chats={MINE}, updates_fn=bot.updates,
             send_fn=bot.send,
-            capture_fn=lambda text, conn=None, push=True: capture.run(
-                text, conn=conn, push=False, mode="create",
+            capture_fn=lambda text, conn=None, push=True, via=None: capture.run(
+                text, conn=conn, push=False, mode="create", via=via,
                 extract_fn=_boom))
         check("not counted as captured, because it is not on the board yet",
               stats["captured"], 0)
@@ -264,11 +275,11 @@ def main():
             db.set_state(conn, telegram.STATE_KEY, "600")
         seen = []
 
-        def capture_or_die(text, conn=None, push=True):
+        def capture_or_die(text, conn=None, push=True, via=None):
             seen.append(text)
             if text == "third":
                 raise RuntimeError("crash")
-            return capture.run(text, conn=conn, push=False, mode="create",
+            return capture.run(text, conn=conn, push=False, mode="create", via=via,
                                extract_fn=extract_of(text, f"Do {text}"))
 
         bot = Bot([[update(600, "first"), update(601, "second"), update(602, "third"),
@@ -286,9 +297,10 @@ def main():
         bot2 = Bot([[update(602, "third"), update(603, "fourth")]])
         telegram.poll_once(conn, push=False, chats={MINE}, updates_fn=bot2.updates,
                            send_fn=bot2.send,
-                           capture_fn=lambda text, conn=None, push=True: capture.run(
-                               text, conn=conn, push=False, mode="create",
-                               extract_fn=extract_of(text, f"Do {text}")))
+                           capture_fn=lambda text, conn=None, push=True, via=None:
+                           capture.run(text, conn=conn, push=False, mode="create",
+                                       via=via,
+                                       extract_fn=extract_of(text, f"Do {text}")))
         check("asked Telegram from the held id", bot2.asked[0], 602)
         check("and now everything is acknowledged",
               telegram.stored_offset(conn), 604)

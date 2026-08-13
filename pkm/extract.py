@@ -102,6 +102,11 @@ COMMITMENT_SCHEMA = {
                              "description": "content | research | ops | positioning | null."},
                     "priority": {"anyOf": [{"type": "string"}, {"type": "null"}],
                                  "description": "P0 | P1 | P2 | null. Only if the notes say so."},
+                    # §26. Not enumerated here: the list lives in tags.md and is
+                    # rendered into the prompt, so a project added there needs no
+                    # code change. The validator is the gate either way.
+                    "project": {"anyOf": [{"type": "string"}, {"type": "null"}],
+                                "description": "One of the listed projects, or null."},
                 },
                 "required": ["task", "direction", "owner", "due_date", "quote", "speaker"],
                 "additionalProperties": False,
@@ -420,6 +425,7 @@ def validate(raw: dict, episode: dict) -> tuple[list[dict], list[dict]]:
             "area": tag["area"],
             "type": tag["type"],
             "priority": tag["priority"],
+            "project": tag["project"],
         })
 
     return kept, dropped

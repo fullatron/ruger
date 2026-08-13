@@ -141,16 +141,43 @@ def extract_episode(conn: sqlite3.Connection, episode, *, extract_fn=None) -> di
     }
 
 
-def _same_evidence(a: str | None, b: str | None) -> bool:
-    """Do two quotes point at the same line of the transcript?
+# How much two quotes have to overlap to be the same line of the transcript (§25).
+#
+# **Measured on this board, not guessed.** Equality was the original rule and it
+# breaks on the one thing that actually happens: Wispr's refine pass rewrites the
+# transcript, so "right, including the positioning document, uh, the headlines"
+# becomes "right? Including the positioning document, the headlines" and the
+# identity key stops matching — which is how one note extracted twice produced two
+# parallel sets of cards.
+#
+# Across every pair of rows inside one note: the known duplicates scored 0.67,
+# 0.73, 0.78, 0.83 and 0.89, and the highest score between two genuinely different
+# tasks was 0.31. A threshold of 0.6 sits in the middle of that gap.
+QUOTE_MATCH = 0.6
 
-    Compared through the same normaliser the verbatim check uses, so a model
-    that re-quotes the line with different formatting still counts as the same
-    piece of evidence.
+
+def evidence_score(a: str | None, b: str | None) -> float:
+    """How much two quotes look like the same line of the transcript.
+
+    Loosened through the same normaliser the verbatim check uses, so a re-quote
+    with different formatting still reads as the same evidence, then compared by
+    overlap rather than equality — because a rewritten transcript changes the
+    words while still pointing at the same promise.
     """
     if not a or not b:
-        return False
-    return extract._loosen(a, markup=True) == extract._loosen(b, markup=True)
+        return 0.0
+    la = extract._loosen(a, markup=True)
+    lb = extract._loosen(b, markup=True)
+    if not la or not lb:
+        return 0.0
+    if la == lb:
+        return 1.0
+    return dedup.jaccard(dedup.normalise_text(la), dedup.normalise_text(lb))
+
+
+def _same_evidence(a: str | None, b: str | None) -> bool:
+    """Do two quotes point at the same line of the transcript?"""
+    return evidence_score(a, b) >= QUOTE_MATCH
 
 
 def reextract_episode(conn: sqlite3.Connection, episode, *, extract_fn=None) -> dict:
@@ -217,14 +244,24 @@ def merge_outcome(conn: sqlite3.Connection, episode, outcome) -> dict:
         # quote is a verbatim line from the transcript, so it survives any
         # rewording — including a rename by a human, which would otherwise
         # drop below the dedup threshold and produce a duplicate.
-        match = next(
-            (r for r in unclaimed.values() if _same_evidence(r["quote"], item["quote"])),
-            None,
-        )
+        #
+        # The BEST-scoring quote wins, not the first one over the line: a
+        # rewritten transcript can leave two rows plausibly close to one line, and
+        # taking whichever came first out of a dict is a coin flip (§25).
+        scored = sorted(
+            ((evidence_score(r["quote"], item["quote"]), r) for r in unclaimed.values()),
+            key=lambda pair: (pair[0], int(pair[1]["id"])), reverse=True)
+        match = scored[0][1] if scored and scored[0][0] >= QUOTE_MATCH else None
+
         if match is None:
-            candidates = [r for r in unclaimed.values()
-                          if r["owner_norm"] == item["owner_norm"]]
-            match, _ = dedup.find_match(item, candidates)
+            # The owner filter is deliberately NOT applied here, and that is a
+            # change made after measuring (§25). One note's two extraction passes
+            # spelled the same person `Raul` and `Rahul Balakavi`, `Himanshu` and
+            # `Himanshu Rathod` — so the filter hid a pair scoring 0.70 on task
+            # text, well over the threshold. Within ONE note the task text at 0.6
+            # is a strong enough signal without it, and a wrong owner is visible
+            # on the card, while a duplicate is not.
+            match, _ = dedup.find_match(item, list(unclaimed.values()))
 
         if match is not None:
             row = unclaimed.pop(int(match["id"]))
@@ -244,11 +281,33 @@ def merge_outcome(conn: sqlite3.Connection, episode, outcome) -> dict:
                 stats["updated"] += 1
             continue
 
-        # Not from this meeting: it may still be a restatement of an open
-        # promise made elsewhere (D4).
+        # Neither the quote nor the wording matched, which leaves the case both
+        # lexical steps are blind to: the same promise said differently. Two kinds
+        # of candidate, asked in ONE question (§25):
+        #
+        #   - rows from THIS note that nothing has claimed. The judge used to be
+        #     denied these, so a second extraction pass had no semantic backstop
+        #     at all and inserted a parallel card. Measured on episode 40: it
+        #     recognised 6 of 8, including a pair the owner filter had hidden.
+        #   - open promises from OTHER notes, which is D4's restatement case.
+        #
+        # One call rather than two, and where the winner came from decides what
+        # happens to it: a row from this note is the same card being re-extracted
+        # and gets updated, a row from elsewhere gets a mention.
         elsewhere = [r for r in db.open_commitments_for_owner(conn, item["owner_norm"])
                      if int(r["episode_id"]) != episode_id]
-        match, _score, _how = similar.resolve(item, elsewhere)
+        match, _score, _how = similar.resolve(item, list(unclaimed.values()) + elsewhere)
+        if match is not None and int(match["id"]) in unclaimed:
+            row = unclaimed.pop(int(match["id"]))
+            db.update_commitment(conn, int(row["id"]), {
+                "quote": item["quote"], "speaker": item["speaker"],
+                **({} if row["edited"] else {
+                    "task": item["task"], "direction": item["direction"],
+                    "owner": item["owner"],
+                    "due_date": item["due_date"] or row["due_date"]}),
+            }, mark_edited=False)
+            stats["protected" if row["edited"] else "updated"] += 1
+            continue
         if match is not None:
             db.add_mention(conn, int(match["id"]), episode_id, occurred_at,
                            item["quote"], item["speaker"])

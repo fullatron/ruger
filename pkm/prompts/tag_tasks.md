@@ -37,6 +37,17 @@ A value that is not on a list is thrown away, so guessing costs you the tag.
   - `positioning` — ICP, messaging, pricing, strategy, how the thing is presented.
 - `priority` — **only when the task text itself says so.** "P0" in the text earns
   `P0`. A task that merely sounds urgent does not. Almost always `null`.
+- `project` — which **workstream** the task belongs to, so a board grouped by it
+  reads as a few blocks instead of forty rows. `null` is right whenever no listed
+  project clearly owns the task: an errand belongs to none, and stretching a name
+  to cover a task that merely touches the project is how the grouping stops being
+  trustworthy.
+
+  **The meeting title is NOT the project.** It is there for `area`. A stand-up
+  covers many workstreams: one note called "Creator Content Distribution Platform"
+  held LinkedIn profile updates, HubSpot campaign tracking and a conference
+  follow-up, and none of those belong to that project. Decide from the task's own
+  words, and where they name nothing on the list, return `null`.
 
 ## The judgement calls
 
@@ -58,32 +69,42 @@ one hides inside a filter and is never seen again.
 
 ## Worked examples
 
-| task | area | type | priority |
-|---|---|---|---|
-| Write the P0 pricing comparison blogs for AmpUp | `work` | `content` | `P0` |
-| Conduct research on the aviation vertical | `work` | `research` | `null` |
-| Add Saransh to the GitHub team and the GTM tools repo | `work` | `ops` | `null` |
-| Capture WealthAmp ICP and positioning learnings into a doc | `work` | `positioning` | `null` |
-| Watch the full explainer video for storytelling insight | `work` | `research` | `null` |
-| Resend the ShopOS handoff sheets | `work` | `ops` | `null` |
-| Sell Saatvik Green Energy stock | `personal` | `null` | `null` |
-| Find a stay in Koramangala | `personal` | `null` | `null` |
-| Send a doc today | `work` | `ops` | `null` |
+| task | area | type | priority | project |
+|---|---|---|---|---|
+| Write the P0 pricing comparison blogs for AmpUp | `work` | `content` | `P0` | `pricing` |
+| Conduct research on the aviation vertical | `work` | `research` | `null` | `vertical-sites` |
+| Add Saransh to the GitHub team and the GTM tools repo | `work` | `ops` | `null` | `null` |
+| Capture WealthAmp ICP and positioning learnings into a doc | `work` | `positioning` | `null` | `vertical-sites` |
+| Watch the full explainer video for storytelling insight | `work` | `research` | `null` | `null` |
+| Resend the ShopOS handoff sheets | `work` | `ops` | `null` | `handover` |
+| Update Amit's LinkedIn banner and headline | `work` | `content` | `null` | `linkedin` |
+| Update LinkedIn profiles for Amit, Rahul B, Steven · Creator Content Distribution Platform | `work` | `ops` | `null` | `linkedin` |
+| Structure HubSpot campaign tracking · Creator Content Distribution Platform | `work` | `ops` | `null` | `campaigns` |
+| Sell Saatvik Green Energy stock | `personal` | `null` | `null` | `null` |
+| Find a stay in Koramangala | `personal` | `null` | `null` | `null` |
+| Send a doc today | `work` | `ops` | `null` | `null` |
 
-The last row is the one to learn from: the task is vague, so `type` is a guess at
+The two rows carrying a meeting title after a `·` are the ones to study: both were
+said in a stand-up named after ONE project, and neither belongs to it. The note
+title tells you the work is `work`; the task tells you the project.
+
+Two more rows to learn from. **"Send a doc today"** is vague, so `type` is a guess at
 best — but "send a doc" is plainly an errand of the `ops` kind, and `area` is
-still clearly `work`. Tag what you know and leave the rest `null`.
+still clearly `work`. **"Add Saransh to the GitHub team"** has no `project` even
+though the repo belongs to one: access is access, and stretching a project name to
+cover it is how a grouping stops being worth trusting. Tag what you know and leave
+the rest `null`.
 
 ## Output shape
 
 Return exactly this and nothing else — no prose, no markdown fences. One object
 per task you were given, carrying the same `id`. Omit a task entirely only if you
-would return `null` on all three axes.
+would return `null` on every axis.
 
 ```
 {"tags": [
-  {"id": 12, "area": "work", "type": "content", "priority": "P0"},
-  {"id": 13, "area": "personal", "type": null, "priority": null}
+  {"id": 12, "area": "work", "type": "content", "priority": "P0", "project": "pricing"},
+  {"id": 13, "area": "personal", "type": null, "priority": null, "project": null}
 ]}
 ```
 

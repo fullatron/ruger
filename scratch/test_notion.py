@@ -347,7 +347,34 @@ def test_property_mapping():
     check("evidence carries the quote and who said it",
           props["Evidence"]["rich_text"][0]["text"]["content"],
           "“I'll audit them.” — Alex")
-    check("source", props["Source"]["select"]["name"], "Extracted")
+    # §24. A note with no recorded route still says something true: this row's id
+    # is a plain inbox filename, which proves a file somebody put there and
+    # nothing more.
+    check("source names the route it came in by",
+          props["Source"]["select"]["name"], "Dropped into the inbox")
+    check("and Met on falls back to the date when there is no clock time",
+          props["Met on"]["date"], {"start": "2026-08-03"})
+
+    print("\n  §24 — the clock time and the route, when the note carries them:")
+    timed = notion.content_properties({
+        **row, "via": "wispr", "captured_at": "2026-08-11T00:19:12+05:30",
+        "ended_at": "2026-08-11T00:27:32+05:30"})
+    check("Met on carries the real instant, not a bare date",
+          timed["Met on"]["date"], {"start": "2026-08-11T00:19:12+05:30"})
+    check("and Source names the app", timed["Source"]["select"]["name"],
+          "Wispr Flow call")
+    check("a phone capture says so",
+          notion.content_properties({**row, "via": "telegram"})["Source"]["select"]["name"],
+          "Telegram capture")
+    check("an unknown route is never invented from a wispr id",
+          notion.source_option({"episode_external_id": "wispr-abc", "kind": "meeting"}),
+          "Wispr Flow call")
+    # The honest half: a `capture-` id proves a capture and NOT which device, so
+    # it must not resolve to "Menu bar" or "Telegram".
+    check("and a bare capture id claims no device",
+          notion.source_option({"episode_external_id": "capture-20260812-002502",
+                                "kind": "capture"}),
+          "Capture (route unknown)")
 
     check("no due date clears rather than omits",
           notion.content_properties({**row, "due_date": None})["Due"]["date"], None)
@@ -564,6 +591,12 @@ def test_push_and_pull(conn):
     open_row = next(r for r in db.commitments_to_push(conn)
                     if r["external_id"] and r["status"] != "done")
     oid, opage = int(open_row["id"]), open_row["external_id"]
+    # This one is Maya's, so push opened it under Dependency (§23) and it is
+    # already out of the to-do count for that reason. §22 is about work of YOURS
+    # that you park, so clear that stamp first — otherwise the two buckets are
+    # measuring each other and the assertion below proves nothing.
+    with db.transaction(conn):
+        conn.execute("UPDATE commitments SET dependency_at = NULL WHERE id = ?", (oid,))
     STATE["pages"][opage]["properties"]["Status"] = {
         "select": {"name": notion.DEFERRED_OPTION}}
 
@@ -616,6 +649,455 @@ def test_push_and_pull(conn):
         db.update_commitment(conn, oid, {"due_date": None})
     STATE["pages"][opage]["properties"]["Status"] = {"select": {"name": "To do"}}
     notion.pull(conn)
+
+
+def test_dependencies(conn):
+    """§23 — somebody else's promise, filed out of the column you read.
+
+    The two cases carrying the most weight. First, **nothing of yours may ever
+    reach that column**: Dependency aliases to `todo`, so a board offering it
+    would otherwise have `status_payload` file your own work as somebody else's —
+    the same trap §22 names for Someday. Second, **the sweep must never fight
+    you**: it runs on a tick, so a card you drag back out has to stay out, which
+    is why `dependency_at` records that a card WAS filed rather than where it
+    sits.
+    """
+    print("\n§23 — the column is found by name, in this board's own spelling:")
+    check("ours", notion.dependency_option(
+        {"status_options": ["To do", "Dependency"]}), "Dependency")
+    check("a synonym", notion.dependency_option(
+        {"status_options": ["Waiting on", "Done"]}), "Waiting on")
+    check("none at all", notion.dependency_option(
+        {"status_options": ["To do", "Done"]}), "")
+
+    print("\n  a dependency is OPEN work, so it reads back rather than as junk:")
+    filed = {"properties": {"Status": {"select": {"name": "Dependency"}}}}
+    check("Dependency aliases to todo",
+          notion.STATUS_ALIASES.get(notion.DEPENDENCY_OPTION.lower()), "todo")
+    check("reads as todo", notion.read_status(filed), "todo")
+    check("and is known to be a dependency", notion.is_dependency(filed), True)
+    check("To do is not", notion.is_dependency("To do"), False)
+    check("nor Someday", notion.is_dependency(notion.DEFERRED_OPTION), False)
+    check("nor Archive", notion.is_dependency(notion.ARCHIVE_OPTION), False)
+    # Deliberately excluded: your own task can be blocked on a decision or a
+    # build. Reading that column as "somebody else's" would file your work away.
+    check("and NOT Blocked", notion.is_dependency("Blocked"), False)
+
+    print("\n  NOTHING of yours is ever opened there:")
+    for label, options in (
+        ("alongside the usual ones", [notion.DEPENDENCY_OPTION, "Not started",
+                                      "In progress", "Done"]),
+        ("Ruger's own vocabulary", [notion.DEPENDENCY_OPTION, "To do", "Done"]),
+        ("hostile: the ONLY todo-ish option", [notion.DEPENDENCY_OPTION, "Done"]),
+        ("hostile: with Someday and nothing else",
+         [notion.DEPENDENCY_OPTION, notion.DEFERRED_OPTION]),
+    ):
+        payload = notion.status_payload(
+            "todo", {"status_prop": "Status", "status_type": "status",
+                     "status_options": options})
+        picked = (payload or {}).get("Status", {}).get("status", {}).get("name")
+        check(f"todo never resolves to it ({label})",
+              picked is not None and notion.is_dependency(picked), False)
+    check("with no usable option it sends no Status at all",
+          notion.status_payload("todo", {"status_prop": "Status",
+                                         "status_type": "status",
+                                         "status_options": [notion.DEPENDENCY_OPTION]}),
+          None)
+
+    print("\n  the rule for what gets filed lives in one place:")
+    # Push applies it to a page that does not exist yet and the sweep applies it
+    # to every page that does. The two disagreeing would put a card in a
+    # different column depending on which path reached it first.
+    base = {"direction": "theirs", "status": "todo"}
+    check("somebody else's open promise", notion.files_as_dependency(base), True)
+    check("your own work, never",
+          notion.files_as_dependency({**base, "direction": "mine"}), False)
+    check("not once you have started it",
+          notion.files_as_dependency({**base, "status": "doing"}), False)
+    check("nor when it is finished",
+          notion.files_as_dependency({**base, "status": "done"}), False)
+    check("a card parked in Someday stays parked",
+          notion.files_as_dependency({**base, "deferred_at": "2026-08-01T00:00:00"}),
+          False)
+    check("and one already filed is never filed twice",
+          notion.files_as_dependency({**base, "dependency_at": "2026-08-01T00:00:00"}),
+          False)
+
+    print("\nensure_dependency_option puts it beside the parked bucket:")
+    board = new_id()
+    STATE["databases"][board] = {"id": board, "properties": {
+        "Name": {"title": {}},
+        "Status": {"status": {"options": [
+            {"id": "d1", "name": notion.DEFERRED_OPTION, "color": "purple"},
+            {"id": "d2", "name": "Not started", "color": "gray"},
+            {"id": "d3", "name": "In progress", "color": "blue"},
+            {"id": "d4", "name": "Done", "color": "green"}]}},
+    }}
+    got = notion.ensure_dependency_option(board)
+    options = STATE["databases"][board]["properties"]["Status"]["status"]["options"]
+    check("the option is created", got["created"], True)
+    check("named the way we spell it", got["option"], notion.DEPENDENCY_OPTION)
+    # Both buckets you do not work through, together, to the left of your own
+    # work. Split them and one ends up on either side of the list you read.
+    check("second, right after Someday", [o["name"] for o in options],
+          [notion.DEFERRED_OPTION, notion.DEPENDENCY_OPTION, "Not started",
+           "In progress", "Done"])
+    # The bug this pins: a select REPLACES the option list it is sent, so an
+    # option left out is deleted and every card sitting in it loses its status.
+    check("existing ids survive, so nothing was recreated",
+          [o.get("id") for o in options if o.get("id")], ["d1", "d2", "d3", "d4"])
+    check("it reports the position it actually got", got["position"], 2)
+    check("and what it landed behind", got["after"], notion.DEFERRED_OPTION)
+    check("so there is nothing to warn about", got["note"], "")
+    again = notion.ensure_dependency_option(board)
+    check("a second call adds nothing", again["created"], False)
+    check("and still finds it", again["option"], notion.DEPENDENCY_OPTION)
+
+    print("\n  with no parked bucket it goes first:")
+    plain = new_id()
+    STATE["databases"][plain] = {"id": plain, "properties": {
+        "Name": {"title": {}},
+        "Status": {"status": {"options": [
+            {"id": "e1", "name": "Not started"}, {"id": "e2", "name": "Done"}]}},
+    }}
+    first = notion.ensure_dependency_option(plain)
+    check("position 1", first["position"], 1)
+    check("nothing behind it", first["after"], "")
+    check("and the rest are intact",
+          [o["name"] for o in
+           STATE["databases"][plain]["properties"]["Status"]["status"]["options"]],
+          [notion.DEPENDENCY_OPTION, "Not started", "Done"])
+
+    print("\n  a 200 that changed nothing raises, rather than reporting success:")
+    deaf = new_id()
+    STATE["databases"][deaf] = {"id": deaf, "properties": {
+        "Name": {"title": {}},
+        "Status": {"status": {"options": [{"id": "z", "name": "Done"}]}}}}
+    STATE["read_only"].add(deaf)
+    try:
+        notion.ensure_dependency_option(deaf)
+        check("a silent no-op raised", False, True)
+    except notion.NotionError as exc:
+        check("a silent no-op raised", "by hand in Notion" in str(exc), True)
+    finally:
+        STATE["read_only"].discard(deaf)
+
+    print("\npush opens somebody else's promise in the Dependency column:")
+    # At creation, not afterwards: a card that has to be moved later has already
+    # been in the way once, which is the whole complaint the column answers.
+    with db.transaction(conn):
+        db.clear_push_state(conn)
+    STATE["pages"].clear()
+    STATE["creates"].clear()
+    stats = notion.push(conn)
+    rows = {int(r["id"]): r for r in db.commitments_to_push(conn)}
+    theirs_ids = [i for i, r in rows.items() if r["direction"] == "theirs"]
+    mine_ids = [i for i, r in rows.items() if r["direction"] == "mine"]
+    opened = {int(c["properties"]["Ruger ID"]["number"]):
+              c["properties"]["Status"]["select"]["name"] for c in STATE["creates"]}
+    check("theirs opened under Dependency",
+          {opened[i] for i in theirs_ids}, {notion.DEPENDENCY_OPTION})
+    check("and yours opened where it always did",
+          {opened[i] for i in mine_ids}, {"To do"})
+    check("push counted them", stats["filed"], len(theirs_ids))
+    check("and stamped them locally",
+          all(rows[i]["dependency_at"] for i in theirs_ids), True)
+    check("yours carries no stamp",
+          any(rows[i]["dependency_at"] for i in mine_ids), False)
+    check("the log names who owes it",
+          any("owed by" in (e["detail"] or "") for e in db.recent_events(conn, 10)),
+          True)
+
+    print("\nthe sweep files the cards that were already on the board:")
+    victim = rows[theirs_ids[0]]
+    vid, vpage = int(victim["id"]), victim["external_id"]
+    with db.transaction(conn):
+        conn.execute("UPDATE commitments SET dependency_at = NULL WHERE id = ?", (vid,))
+    STATE["pages"][vpage]["properties"]["Status"] = {"select": {"name": "To do"}}
+
+    STATE["patches"].clear()
+    plan = notion.file_dependencies(conn, dry_run=True)
+    check("one candidate", plan["candidates"], 1)
+    check("and it is that card", plan["moved"][0]["id"], vid)
+    check("a dry run sends nothing", STATE["patches"], [])
+
+    stats = notion.file_dependencies(conn)
+    check("it was filed", stats["filed"], 1)
+    check("under the option this database offers", stats["option"],
+          notion.DEPENDENCY_OPTION)
+    check("one PATCH, to one page", len(STATE["patches"]), 1)
+    sent = STATE["patches"][0]["body"]["properties"]
+    check("and it carried only Status", list(sent), ["Status"])
+    check("set to Dependency", sent["Status"]["select"]["name"],
+          notion.DEPENDENCY_OPTION)
+    check("the page moved", status_of(STATE["pages"][vpage]), notion.DEPENDENCY_OPTION)
+    check("stamped locally", bool(db.get_commitment(conn, vid)["dependency_at"]), True)
+
+    STATE["patches"].clear()
+    STATE["requests"].clear()
+    check("re-running files nothing twice",
+          notion.file_dependencies(conn)["filed"], 0)
+    check("and costs no HTTP at all", STATE["requests"], [])
+
+    print("\n  dragging one back out is final — the tick never re-files it:")
+    # The archive solves this by restarting a clock; here there is no clock, so
+    # the stamp is the answer: it records that the card WAS filed, and is never
+    # cleared. Leave it clearable and the next tick undoes your drag.
+    STATE["pages"][vpage]["properties"]["Status"] = {"select": {"name": "To do"}}
+    notion.pull(conn)
+    check("the stamp stays, because it records the filing not the column",
+          bool(db.get_commitment(conn, vid)["dependency_at"]), True)
+    STATE["patches"].clear()
+    check("so nothing considers it again",
+          notion.file_dependencies(conn)["candidates"], 0)
+    check("and no card was touched", STATE["patches"], [])
+
+    print("\n  a card YOU drag in is recorded too, exactly once:")
+    mine_row = rows[mine_ids[0]]
+    mid, mpage = int(mine_row["id"]), mine_row["external_id"]
+    STATE["pages"][mpage]["properties"]["Status"] = {
+        "select": {"name": notion.DEPENDENCY_OPTION}}
+    before = db.board_summary(conn)
+    stats = notion.pull(conn)
+    after = db.board_summary(conn)
+    check("pull counted it", stats["depends"], 1)
+    check("it is not read as unreadable", stats["unreadable"], 0)
+    check("the status did not move", db.get_commitment(conn, mid)["status"], "todo")
+    check("stamped", bool(db.get_commitment(conn, mid)["dependency_at"]), True)
+    # The point of the column: it stops inflating the number you read.
+    check("it leaves the to-do count", after["todo"], before["todo"] - 1)
+    check("counted as a dependency instead", after["depends"], before["depends"] + 1)
+    check("and the total is unchanged, so nothing went missing",
+          after["total"], before["total"])
+    check("the log says what happened",
+          any(f"filed under {notion.DEPENDENCY_OPTION}" in (e["detail"] or "")
+              for e in db.recent_events(conn, 10)), True)
+    again = notion.pull(conn)
+    check("a second pull is not a second filing", again["depends"], 0)
+
+    print("\n  a dependency can still be overdue, and that is on purpose:")
+    # Someday is excluded from overdue because "whenever" has no deadline. A
+    # dependency has a date somebody actually gave you, and an overdue one is
+    # what you chase at the stand-up — the most actionable line on the board.
+    with db.transaction(conn):
+        db.update_commitment(conn, vid, {"due_date": "2020-01-01"})
+    counts = db.board_summary(conn)
+    check("out of the to-do count", counts["todo"], after["todo"])
+    check("and still counted overdue, because chasing it is your job",
+          counts["overdue"] >= 1, True)
+    with db.transaction(conn):
+        db.update_commitment(conn, vid, {"due_date": None})
+
+    print("\n  a board with no Dependency option is refused, not improvised:")
+    saved = STATE["databases"][DB_ID]["properties"]["Status"]
+    STATE["databases"][DB_ID]["properties"]["Status"] = {"select": {"options": [
+        {"name": "To do"}, {"name": "In progress"}, {"name": "Done"}]}}
+    with db.transaction(conn):
+        conn.execute("UPDATE commitments SET dependency_at = NULL WHERE id = ?", (vid,))
+    STATE["patches"].clear()
+    try:
+        blocked = notion.file_dependencies(conn)
+        check("it says it is not ready", blocked["ready"], False)
+        check("names the fix", "--setup" in blocked["note"], True)
+        check("and moved nothing", STATE["patches"], [])
+    finally:
+        STATE["databases"][DB_ID]["properties"]["Status"] = saved
+
+    print("\n  unlink forgets the filing with the page it was about:")
+    with db.transaction(conn):
+        db.clear_push_state(conn)
+    check("no stamp survives a forgotten card",
+          any(r["dependency_at"] for r in db.commitments_to_push(conn)), False)
+    STATE["pages"].clear()
+    rebuilt = notion.push(conn)
+    check("so the rebuilt board files them again", rebuilt["filed"], len(theirs_ids))
+
+    # Hand the board back the way the tests below expect it: every row open and
+    # pushed, and the one card a human filed by hand put back where it was.
+    with db.transaction(conn):
+        for row in db.commitments_to_push(conn):
+            db.set_status(conn, int(row["id"]), "todo")
+    check("board restored for the tests that follow",
+          all(r["external_id"] for r in db.commitments_to_push(conn)), True)
+
+
+def test_provenance(conn):
+    """§24 — when a note was captured, and where it came from.
+
+    The load-bearing pair. **A route is never invented**: the vocabulary is closed
+    and a near miss returns nothing, the same rule `tags.normalise` follows, and a
+    `capture-` id resolves to "Capture" rather than to a device nobody recorded.
+    And **the backfill sends two fields only** — 120 cards existed before these
+    fields did, and filling them in with `push --resend` would rewrite every
+    content property and revert anything renamed in Notion (§12).
+    """
+    from pkm import provenance
+
+    print("\n§24 — the route vocabulary is closed, like the tag one:")
+    check("a value in the list", provenance.normalise("wispr"), "wispr")
+    check("case and quotes are packaging", provenance.normalise(' "Telegram" '),
+          "telegram")
+    check("a spelling we accept", provenance.normalise("Wispr Flow"), "wispr")
+    # Every label reads back to its own code, which is what lets a rename happen
+    # without stranding the cards written under the old name.
+    for code, shown in provenance.VIA.items():
+        check(f"the label {shown!r} reads back", provenance.normalise(shown), code)
+    check("and the word the owner used for it",
+          provenance.normalise("menu widget"), "menubar")
+    # "Extracted" was the old Source value for a Wispr call AND a phone capture,
+    # so reading it as either would be inventing the answer.
+    check("the old catch-all resolves to nothing, not to a guess",
+          provenance.normalise("Extracted"), None)
+    check("a near miss is nothing, not the nearest option",
+          provenance.normalise("wisper"), None)
+    check("and neither is a word we never agreed",
+          provenance.normalise("granola"), None)
+    check("empty", provenance.normalise(""), None)
+    check("None", provenance.normalise(None), None)
+    check("a label for a card", provenance.label("menubar"), "Menu bar capture")
+    check("nothing to show for an unknown route", provenance.label("nope"), "")
+    # Spelled the way the Source column has always spelled it: renaming the option
+    # would strand every card already sitting in it.
+    check("hand still says what it is", provenance.VIA["hand"], "Added by hand")
+    check("and every capture route says which box it was",
+          [provenance.VIA[c] for c in ("menubar", "telegram", "cli")],
+          ["Menu bar capture", "Telegram capture", "Terminal capture"])
+
+    print("\n  what an id proves, and what it does not:")
+    check("a wispr id has exactly one writer",
+          provenance.infer("wispr-370318f3", "meeting"), "wispr")
+    check("a capture id proves a capture and no more",
+          provenance.infer("capture-20260812-002502", "capture"), "capture")
+    check("a filename means somebody put a file there",
+          provenance.infer("2026-08-03-weekly.md", "meeting"), "inbox")
+    check("and a manual row has no note at all",
+          provenance.infer(None, None, "manual"), "hand")
+
+    print("\n  the time comes out of a capture id, which is all the old ones have:")
+    stamp = provenance.stamp_from_id("capture-20260812-002502-609731")
+    check("parsed to the second", stamp[:19], "2026-08-12T00:25:02")
+    check("and carries an offset, so it is an instant", len(stamp) > 19, True)
+    check("a filename with no stamp gives nothing",
+          provenance.stamp_from_id("2026-08-03-weekly.md"), None)
+
+    print("\n  a bare date is never promoted to a clock time:")
+    # Midnight is a time nobody established. It has to read as "date only".
+    check("date refused", provenance.parse("2026-08-11"), None)
+    check("timestamp accepted",
+          provenance.parse("2026-08-11T00:19:12+05:30").hour, 0)
+    check("so `when` falls back to the date it was given",
+          provenance.when(None, None, "2026-08-11"), "2026-08-11")
+
+    print("\n  and a span reads as a span:")
+    line = provenance.when("2026-08-11T00:19:12+05:30", "2026-08-11T00:27:32+05:30")
+    check("start and end", "00:19–00:27" in line or "–" in line, True)
+    check("with a zone, because a bare 00:19 is not actionable",
+          line.strip().split()[-1] != "00:19", True)
+    same = provenance.when("2026-08-11T00:19:12+05:30", "2026-08-11T00:19:40+05:30")
+    check("a span under a minute collapses to one time", "–" in same, False)
+    check("an end before the start is not rendered backwards",
+          "–" in provenance.when("2026-08-11T10:00:00+05:30",
+                                 "2026-08-11T09:00:00+05:30"), False)
+
+    print("\n  the provenance line, which is what the page body carries:")
+    described = provenance.describe({
+        "captured_at": "2026-08-11T00:19:12+05:30",
+        "ended_at": "2026-08-11T00:27:32+05:30", "via": "wispr",
+        "meeting": "LinkedIn Profile Optimization",
+        "participants": ["Saransh Anand", "Rahul Goel"]})
+    for bit in ("Captured", "via Wispr Flow", "LinkedIn Profile Optimization",
+                "with Saransh Anand, Rahul Goel"):
+        check(f"says {bit!r}", bit in described, True)
+    check("a row that knows nothing says nothing rather than 'None'",
+          provenance.describe({}), "")
+
+    print("\n  the body line goes out with a created page:")
+    body = notion.page_body({
+        "quote": "let's operationalize it", "speaker": "Rahul Goel",
+        "meeting": "LinkedIn Profile Optimization", "meeting_date": "2026-08-11",
+        "captured_at": "2026-08-11T00:19:12+05:30", "via": "wispr"})
+    trail = body[-1]["paragraph"]["rich_text"][0]["text"]["content"]
+    check("the quote is still the first block", body[0]["type"], "quote")
+    check("who said it comes first on the trail", trail.startswith("Rahul Goel"), True)
+    check("then when it was said", "Captured" in trail, True)
+    check("and by what route", "Wispr Flow" in trail, True)
+
+    print("\nthe backfill patches two fields and nothing else:")
+    with db.transaction(conn):
+        conn.execute("""UPDATE episodes SET captured_at = ?, ended_at = ?, via = ?""",
+                     ("2026-08-03T16:36:12+05:30", "2026-08-03T17:11:04+05:30",
+                      "wispr"))
+    STATE["patches"].clear()
+    plan = notion.send_provenance(conn, dry_run=True)
+    check("every pushed card is a candidate", plan["candidates"],
+          len([r for r in db.commitments_to_push(conn) if r["external_id"]]))
+    check("a dry run sends nothing", STATE["patches"], [])
+    check("and it reports what would change", plan["changed"][0]["via"],
+          "Wispr Flow call")
+
+    stats = notion.send_provenance(conn)
+    check("every card updated", stats["sent"], plan["candidates"])
+    check("nothing failed", stats["failed"], 0)
+    bodies = [p["body"]["properties"] for p in STATE["patches"]]
+    check("two properties per PATCH, no more", {k for b in bodies for k in b},
+          {"Met on", "Source"})
+    # The §12 rule this has to respect: a resend would revert a title fixed in
+    # Notion, and Status must never ride along.
+    check("no title went out", any("Task" in b for b in bodies), False)
+    check("and no Status", any("Status" in b for b in bodies), False)
+    check("the card now carries the instant",
+          bodies[0]["Met on"]["date"]["start"], "2026-08-03T16:36:12+05:30")
+    check("and the route", bodies[0]["Source"]["select"]["name"], "Wispr Flow call")
+
+    print("\n  a board missing the columns is a no-op, not a 400 per card:")
+    saved = dict(STATE["databases"][DB_ID]["properties"])
+    STATE["databases"][DB_ID]["properties"].pop("Met on", None)
+    STATE["databases"][DB_ID]["properties"].pop("Source", None)
+    STATE["patches"].clear()
+    try:
+        thin = notion.send_provenance(conn)
+        check("nothing was sent", STATE["patches"], [])
+        check("and it says so rather than failing", thin["sent"], 0)
+    finally:
+        STATE["databases"][DB_ID]["properties"] = saved
+
+    print("\n  and a note with no clock time keeps its date:")
+    with db.transaction(conn):
+        conn.execute("UPDATE episodes SET captured_at = NULL, ended_at = NULL")
+    STATE["patches"].clear()
+    notion.send_provenance(conn, limit=1)
+    sent = STATE["patches"][0]["body"]["properties"]
+    check("the date, not a fictional midnight", len(sent["Met on"]["date"]["start"]), 10)
+
+    print("\na rename leaves an empty option behind, and it is measured before removal:")
+    # Renaming a label writes a NEW option and leaves the old one in every filter
+    # dropdown. Deleting one deletes the value on every card inside it (§18), so
+    # emptiness is counted from the pages themselves and never assumed.
+    STATE["databases"][DB_ID]["properties"]["Source"] = {"select": {"options": [
+        {"id": "s1", "name": "Wispr Flow call", "color": "blue"},
+        {"id": "s2", "name": "Capture", "color": "yellow"},        # nothing in it
+        {"id": "s3", "name": "Extracted", "color": "default"},     # a card sits here
+    ]}}
+    page = next(iter(STATE["pages"].values()))
+    page["properties"]["Source"] = {"select": {"name": "Extracted"}}
+
+    found = notion.stale_source_options()
+    check("the empty leftover is named", found["stale"], ["Capture"])
+    check("the one with a card in it is NOT", "Extracted" in found["stale"], False)
+    check("and is reported as kept instead", found["kept"], ["Extracted"])
+    check("with the count that saved it", found["held"]["Extracted"], 1)
+
+    gone = notion.drop_source_options({"Capture"})
+    check("it was removed", gone, ["Capture"])
+    left = [o["name"] for o in
+            STATE["databases"][DB_ID]["properties"]["Source"]["select"]["options"]]
+    check("and every other option survived", left,
+          ["Wispr Flow call", "Extracted"])
+    check("ids intact, so nothing was recreated",
+          [o.get("id") for o in
+           STATE["databases"][DB_ID]["properties"]["Source"]["select"]["options"]],
+          ["s1", "s3"])
+    check("dropping nothing is a no-op", notion.drop_source_options(set()), [])
 
 
 def test_edge_cases(conn):
@@ -1166,6 +1648,8 @@ def main() -> None:
             test_status_reading()
             test_push_and_pull(conn)
             test_archive(conn)
+            test_dependencies(conn)
+            test_provenance(conn)
             test_edge_cases(conn)
             test_transport(conn)
             test_schema_and_pagination(conn)

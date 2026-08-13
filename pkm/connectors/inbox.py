@@ -12,6 +12,9 @@ Granola has none. Everything falls back to something derivable from the file:
     date: 2026-08-01
     participants: [Alex, Maya]
     id: granola-892f9134          # optional; defaults to the relative path
+    captured_at: 2026-08-01T16:36:12+05:30   # §24; optional, the real clock time
+    ended_at: 2026-08-01T17:11:04+05:30      # §24; optional, for anything with a span
+    via: wispr                               # §24; optional, the route it arrived by
     ---
     ... notes or transcript ...
 """
@@ -22,7 +25,7 @@ import re
 from datetime import date, datetime
 from pathlib import Path
 
-from .. import config
+from .. import config, provenance
 
 MARKDOWN_SUFFIXES = {".md", ".markdown", ".txt"}
 
@@ -143,6 +146,29 @@ def _date_for(path: Path, fields: dict, body: str) -> tuple[str, str]:
     return mtime, "mtime"
 
 
+def _captured_for(fields: dict, external_id: str) -> tuple[str | None, str | None]:
+    """(captured_at, ended_at) as ISO strings, or None. §24.
+
+    A `captured_at:` in the frontmatter is the writer telling us the real clock
+    time. Absent, a capture id still carries one — `capture-20260812-002502` is
+    00:25:02 local — which is what makes the older notes recoverable rather than
+    stuck at the tick that ingested them.
+
+    Nothing is invented from a bare date: midnight is a time nobody established.
+    """
+    captured = None
+    for field in ("captured_at", "recorded_at", "started_at"):
+        stamp = provenance.parse(fields.get(field))
+        if stamp:
+            captured = stamp.isoformat(timespec="seconds")
+            break
+    if captured is None:
+        captured = provenance.stamp_from_id(external_id)
+
+    ended = provenance.parse(fields.get("ended_at"))
+    return captured, (ended.isoformat(timespec="seconds") if ended else None)
+
+
 def _participants_for(fields: dict) -> list[str]:
     for field in ("participants", "attendees", "people", "with"):
         value = fields.get(field)
@@ -166,6 +192,8 @@ def read_file(path: Path, inbox: Path | None = None) -> dict:
 
     external_id = str(fields.get("id") or "").strip() or rel
     occurred_at, date_source = _date_for(path, fields, body)
+    captured_at, ended_at = _captured_for(fields, external_id)
+    kind = str(fields.get("kind") or "").strip().lower()
 
     if not body.strip():
         raise InboxError(f"{path.name}: file has no body after frontmatter")
@@ -175,10 +203,17 @@ def read_file(path: Path, inbox: Path | None = None) -> dict:
         # `kind` describes the shape of the episode, and unlike `source` it has no
         # CHECK constraint — which is what lets a capture (§10, D15) be told apart
         # from a meeting without rebuilding a table under a live database.
-        "kind": str(fields.get("kind") or "").strip().lower(),
+        "kind": kind,
         "external_id": external_id,
         "occurred_at": occurred_at,
         "date_source": date_source,
+        # §24. The real clock time and the route in. `via` falls back to what the
+        # id proves rather than to a guess: a `wispr-` prefix has exactly one
+        # writer, a `capture-` prefix proves a capture and not which device.
+        "captured_at": captured_at,
+        "ended_at": ended_at,
+        "via": provenance.normalise(fields.get("via")) or provenance.infer(
+            external_id, kind),
         "title": _title_for(path, fields, body),
         "participants": _participants_for(fields),
         # Verbatim, unmodified: the quote check in §5 runs against this text.

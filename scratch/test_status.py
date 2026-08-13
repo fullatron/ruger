@@ -172,6 +172,59 @@ def main() -> None:
         with db.transaction(conn):
             conn.execute("DELETE FROM commitments WHERE id = ?", (cid,))
 
+        print("\nsomebody else's promise leaves the to-do count (§23):")
+        # The whole point of the Dependency column: one stand-up puts ten of
+        # these on the board, and counting them in the number you read to decide
+        # what to do next is exactly the noise it exists to take out.
+        dep = add(conn, "Send the Segment keys", "theirs", "Himanshu",
+                  due="2026-01-01", pushed=True)
+        before = db.board_summary(conn, today="2026-08-05")
+        check("it counts as to do until it is filed", before["todo"], 3)
+        check("and nothing is a dependency yet", before["depends"], 0)
+
+        with db.transaction(conn):
+            db.mark_dependency(conn, dep)
+        after = db.board_summary(conn, today="2026-08-05")
+        check("filed, it leaves the to-do count", after["todo"], before["todo"] - 1)
+        check("counted separately instead", after["depends"], 1)
+        check("the total is unchanged, so nothing went missing",
+              after["total"], before["total"])
+        # Different from Someday on purpose: "whenever" has no deadline, but a
+        # date somebody gave you does, and an overdue dependency is what you
+        # chase at the stand-up.
+        check("and it is still overdue, because chasing it is your job",
+              after["overdue"], before["overdue"])
+
+        print("\n  and it is visible rather than merely quiet:")
+        snap = status.snapshot(conn)
+        check("the menu says who you are waiting on",
+              "1 waiting on someone else" in status.swiftbar(snap), True)
+        check("so does the human rendering",
+              "1 waiting on someone" in status.human(snap), True)
+        check("and the board line names the bucket",
+              "1 dependency" in status.human(snap), True)
+
+        with db.transaction(conn):
+            db.mark_dependency(conn, dep)
+        check("a second filing does not restart the stamp",
+              db.board_summary(conn)["depends"], 1)
+
+        print("\n  a filed row is never offered to the sweep twice:")
+        check("nothing left to file",
+              db.commitments_to_file_as_dependency(conn), [])
+        with db.transaction(conn):
+            conn.execute("UPDATE commitments SET dependency_at = NULL WHERE id = ?",
+                         (dep,))
+        check("but an unfiled one is",
+              [int(r["id"]) for r in db.commitments_to_file_as_dependency(conn)], [dep])
+        with db.transaction(conn):
+            db.set_deferred(conn, dep)
+        check("unless it is parked in Someday, which wins",
+              db.commitments_to_file_as_dependency(conn), [])
+
+        with db.transaction(conn):
+            conn.execute("DELETE FROM commitments WHERE id = ?", (dep,))
+
         print("\nthe timer's liveness comes from the log's mtime:")
         check("no log at all means it has never run", status.tick()["ran"], False)
         check("and that counts as stale", status.tick()["stale"], True)

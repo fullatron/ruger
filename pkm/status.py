@@ -166,9 +166,11 @@ def human(snap: dict) -> str:
     lines.append(f"board      {plural(b['total'], 'commitment')} "
                  f"({b['todo']} to do, {b['doing']} doing, {b['done']} done"
                  + (f", {b['deferred']} someday" if b.get("deferred") else "")
+                 + (f", {b['depends']} dependency" if b.get("depends") else "")
                  + (f", {b['archived']} archived" if b.get("archived") else "")
                  + ")")
     lines.append(f"           {b['mine']} mine, {b['theirs']} theirs"
+                 + (f", {b['depends']} waiting on someone" if b.get("depends") else "")
                  + (f", {b['overdue']} overdue" if b["overdue"] else ""))
     lines.append(f"notes      {b['notes']}"
                  + (f", last extracted {b['last_extracted']}" if b["last_extracted"] else ""))
@@ -205,6 +207,11 @@ def swiftbar(snap: dict) -> str:
     # line is noise, and the whole point of parking work is to stop looking at it.
     if b.get("deferred"):
         out.append(f"{b['deferred']} parked for someday | color={GREY}")
+    # §23. Same rule as above: shown only when there is something to wait on.
+    # It is out of the to-do count, so without this line the work would be
+    # invisible rather than merely quiet.
+    if b.get("depends"):
+        out.append(f"{b['depends']} waiting on someone else | color={GREY}")
     if b["overdue"]:
         out.append(f"{b['overdue']} overdue | color={RED}")
     out.append(f"{b['mine']} mine · {b['theirs']} theirs | color={GREY}")

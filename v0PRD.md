@@ -1079,6 +1079,294 @@ whole point is that nothing moves it but you.
 
 ---
 
+## 23. Dependency — the tasks that are not yours
+
+One stand-up produces ten commitments and two of them are yours. The other eight
+are real, worth keeping, and useless in the column you read every morning: they
+arrive in **Not started** next to your own work, and a list you have to filter in
+your head is a list you stop reading. This is the noise, measured on the live
+board on 2026-08-12: **42 open tasks that were the owner's, 15 that were somebody
+else's**, in one column.
+
+The column is called **Dependency**, and it sits between Someday and your own
+work. It is the same mechanism as §18 and §22 — a Status option in Notion, two
+timestamps locally — and it differs from both in one important way: **Ruger fills
+this one.**
+
+- **`direction = 'theirs'` is the whole signal, and no model decides it again.**
+  Extraction already resolved who owes the task and stored it, so filing costs no
+  call, cannot drift between runs, and cannot disagree with the owner chip on the
+  card. A `dependency` tag in the §21 vocabulary was the alternative and it is
+  strictly worse: the axes hold one value each, so it would have to evict `ops`
+  or `content` from a card to say something the row already knew.
+- **A card is filed at creation, not moved afterwards.** A card that has to be
+  moved has already been in the way once, which is the entire complaint.
+  `file_dependencies` exists for the cards that were on the board before the
+  column was, for a row whose owner you corrected here afterwards, and for a
+  create that failed. It is stage 5 of the tick.
+- **Nothing of yours is ever put there.** Dependency aliases to `todo` on the way
+  in — parked-but-open, exactly as Someday is — so without a guard
+  `status_payload` would file your own work as somebody else's on any board where
+  that option happened to be the first todo-ish one. Excluded from the alias
+  fallback, the same way Archive and Someday are, and the four hostile shapes are
+  pinned in `test_notion.py`.
+- **"Blocked" is deliberately not a synonym.** Your own task can be blocked — on
+  a decision, on a build, on nothing in particular. Reading that column as "not
+  mine" would file your work away, and quietly.
+- **Locally it is a `dependency_at` stamp on a row that stays `todo`.** Third time
+  for the same reason: `commitments.status` has a CHECK and widening one means
+  rebuilding the table under a live database.
+- **The stamp records that the card WAS filed, not that it still sits there.** This
+  is the difference from `deferred_at` and it is load-bearing. This sweep runs on
+  a five-minute tick, so a stamp cleared when you drag a card back into Not
+  started would have the next tick file it again — the drag would undo itself,
+  which is the bug `db.clear_archived` exists to prevent for the archive. So
+  nothing clears it, and dragging a card out is final: you have taken the job on.
+  `pkm unlink` is the one exception, because there the card the stamp is about
+  has been forgotten.
+- **A filed dependency is out of the to-do count**, which is the feature and not a
+  detail, for §22's reason: counting somebody else's promise in the number you
+  read to decide what to do next would leave the noise in the number while
+  appearing to remove it from the board.
+- **It stays in the overdue count, and that is not an inconsistency.** Someday is
+  excluded from overdue because a date on "whenever" is not a deadline. A
+  dependency carries a date somebody actually gave you, and an overdue one is the
+  most actionable line on the board: it is what you chase at the stand-up.
+
+*Not in scope:* chasing anyone (no reminders, no digests — §8 still stands), a
+per-owner view, and moving a card out of Dependency from here. Notion owns status
+(D9), so taking a dependency on is a drag, and it sticks.
+
+---
+
+## 24. When it was captured, and where it came from
+
+A card said *Met on 11 Aug* and *Extracted*, and neither was enough to reconstruct
+what the conversation was. The call actually ran **00:19 to 00:27** — a late-night
+one, which is a fact about how much weight to give it — and it arrived from Wispr
+Flow rather than from the phone or the board. Both were known at write time and
+both were thrown away:
+
+- `wispr.meeting_date()` read `createdAt` and `endedAt` — a UTC string and epoch
+  milliseconds — and truncated them to a calendar date.
+- `capture.write_note` knew the local time to the microsecond and kept it only
+  inside the filename.
+- Nothing recorded the route at all, because the menu bar dialog and Telegram
+  share `capture.run` and neither said which one it was.
+
+So an episode carries three things now: `captured_at` (when it happened),
+`ended_at` (when it stopped, which was already a column and NULL on every row),
+and `via` (the route in).
+
+- **`started_at` stays a calendar date.** Relative due dates resolve against it —
+  "by Friday" is read from that column — so the clock time rides alongside rather
+  than widening it.
+- **A bare date is never promoted to a time.** A note with no `captured_at` shows
+  its date and nothing more. Rendering 00:00 would be stating something nobody
+  established, which is the same rule as refusing to guess a tag.
+- **`via` is a closed vocabulary** in `pkm/provenance.py`. A near miss returns
+  None, exactly as `tags.normalise` does.
+- **A label has to name the thing you would go and open.** The first cut used the
+  internal words — *Capture*, *Extracted*, *Board* — and the owner's verdict was
+  that they were untraceable: reading one on a card did not say where to look. So
+  every capture route now says *capture* and says which box — **Menu bar capture,
+  Telegram capture, Terminal capture** — the two that are not captures say what
+  they are (**Wispr Flow call**, **Pasted in the board**), and the rest name the
+  place to look (**Dropped into the inbox**, **Added by hand**).
+- **A label change is a migration.** The label is the value stored in Notion, so
+  renaming one means re-patching every card and deleting the option left behind
+  empty. The reverse lookup is derived from the labels rather than typed out, so a
+  card written under an old name still parses.
+- **The honest value is `Capture (route unknown)`,** named for what it cannot tell
+  you. 34 captures were on the board before routes were recorded, and Telegram had
+  already run, so it is knowable that those were dictated or typed and **not**
+  knowable on which device. Labelling them "Menu bar capture" would put a fact on
+  a card that nobody established. What *is* exact for them is the time: it comes
+  out of the filename stamp.
+- **Deleting a stale option is guarded by a count of the pages in it.** Removing a
+  select option removes the value from every card inside it (§18), so emptiness is
+  measured, never assumed. The one page a human made in Notion by hand still holds
+  the old *Extracted* value, and it is reported and left alone.
+- **Wispr's backfill edits the inbox FILE, not the episode row.** The note stays
+  the artifact the database is derived from (D2), and because the content hash is
+  computed over the body, adding frontmatter re-extracts nothing and rebuilds no
+  card.
+- **Provenance is written on every ingest, not only when the transcript changed.**
+  `upsert_episode` rewrites on a changed hash, so a note whose body is identical
+  but which has *gained* a `captured_at` would otherwise keep nothing — which is
+  how the data went missing in the first place.
+- **The backfill sends two properties and no more.** 120 cards existed before
+  these fields did, and filling them in with `push --resend` would rewrite every
+  content property and revert anything renamed in Notion (§12). Same shape as
+  `send_tags`.
+- **The page body's provenance line is written at creation only.** Appending a
+  second one to 120 existing pages would leave every card carrying two lines that
+  disagree, so the properties carry the fact for those and new cards get the line.
+
+*Not in scope:* a duration property (the span is in the line, and a "17 minute
+call" column is not something to filter on), per-speaker timing inside a
+transcript, and any attempt to distinguish the older captures. That last one is
+unknowable and inventing it would be worse than the gap.
+
+---
+
+## 25. One note, extracted twice
+
+Reported as "a bunch of content cards are duplicates". §11's dedup was working as
+designed and the duplicates had almost nothing to do with paraphrase: **episode 40
+held 29 cards where about 15 belonged.** Wispr rewrote that transcript when the
+summary was generated, the note re-extracted — which is correct — and the merge
+could not recognise its own rows. Three separate reasons, each measured:
+
+- **Identity was the quote, compared for equality.** The refine pass turned
+  *"right, including the positioning document, uh, the headlines"* into *"right?
+  Including the positioning document, the headlines"*, so the key stopped matching.
+  Those score **0.83** on overlap; another pair scored **0.89**.
+- **The task-text fallback was filtered by exact owner match.** One note's two
+  passes spelled the same person `Raul` and `Rahul Balakavi`, `Himanshu` and
+  `Himanshu Rathod`, `Akash` and `Aakash Kumar`. A pair scoring **0.70** on task
+  text — over the threshold — was never compared.
+- **The judge was explicitly denied the same note's rows.** `elsewhere` filtered
+  the episode out, so after both lexical steps missed there was no semantic
+  backstop at all. Given those rows it recognised **6 of 8**.
+
+The fixes, in the order they run: quote **similarity** at 0.6 rather than
+equality, the best-scoring quote rather than the first over the line, no owner
+filter within one note, and one judge call over this note's unclaimed rows *plus*
+open promises from elsewhere — where the winner came from decides whether the row
+is updated or gains a mention. On episode 40: 4 of 15 caught lexically where 0
+were before, and the judge is now asked about the rest.
+
+**The threshold is measured, not chosen.** Across every pair of rows inside one
+note, the known duplicates scored 0.67, 0.73, 0.78, 0.83 and 0.89, and the highest
+score between two genuinely different tasks was 0.31.
+
+### Ranking candidates by age was hiding the real case
+
+The complaint's own example — a card made weeks ago, mentioned again in a stand-up
+— could not be caught for a different reason: `MAX_CANDIDATES` is 12 and the
+shortlist was sorted by id, so with 25 open tasks **the 13 oldest were never shown
+to the judge.** The oldest task is exactly the one you restate later. Ranked by
+overlap instead, with recency as the tie-break.
+
+### What is NOT a duplicate
+
+Three of the cards named in the report were *"Audit all team profiles, align
+messaging, chase team members"*, *"Update LinkedIn profiles for Amit, Rahul B, and
+Steven"* and *"Complete the positioning document and stakeholder headlines"*. The
+judge calls them different and it is right: three scopes, three sets of people,
+three deliverables. Merging them would bury the one naming Amit, Rahul B and
+Steven inside a vague one — `precision beats recall` cutting the other way. That
+is a **workstream**, and the answer to it is §26, not a lower threshold.
+
+---
+
+## 26. Projects — one workstream, several tasks
+
+A fourth tag axis, so a board grouped by it reads as a handful of blocks instead
+of forty rows. It exists because the previous section's last paragraph has to go
+somewhere: tasks that are genuinely different but belong to one piece of work.
+
+- **A closed list in `pkm/prompts/tags.md`, like the other three axes** (§21), and
+  for the same measured reason: free-form produced `linkedin`, `LinkedIn` and
+  `linkedin-post` over 27 tasks.
+- **Unlike the other three, this list is meant to be edited.** `area`, `type` and
+  `priority` describe the kind of work and never change; a project list is a
+  picture of what you are doing this month. The starter list was read off the real
+  board.
+- **The fallback vocabulary is empty on purpose.** There is no sensible built-in
+  list of somebody's projects, so if the file goes missing the axis switches off
+  rather than tagging every card wrongly — and `for_prompt` leaves an axis with no
+  values out of the prompt entirely, so the model is never invited to fill the gap
+  with something of its own.
+- **`null` is right more often here than on any other axis.** An errand belongs to
+  no project, and "add someone to a repo" has no project even when the repo does.
+  Stretching a name to cover a task that merely touches the work is how a grouping
+  stops being worth trusting.
+- **A project spans meetings.** A name that only ever applies to one note's tasks
+  says nothing the note title did not.
+- **The Notion property is declared with no options.** A `select` creates a missing
+  option on first write, so a project added to the file needs no code change and no
+  schema migration — the opposite trade from `area`/`type`/`priority`, whose
+  colours are pinned because their values never move.
+- **The chip stays muted.** Four coloured chips per row is §21's paint chart, and
+  the thing you scan for stops standing out.
+- **`pkm tag --retag` exists because of this.** Every row already carried a
+  `tagged_at`, so an ordinary backfill would report "every task already has tags
+  decided" and leave the new axis empty on the whole board.
+
+*Not in scope:* a project's own page or rollup in Notion, dates or owners on a
+project, and any automatic creation of new project values. A name appears when a
+human writes it in the file.
+
+### The meeting title is not the project
+
+Measured on the first real backfill and corrected in the prompt: **nearly every
+task from one stand-up took that stand-up's own name.** A note called "Creator
+Content Distribution Platform" held LinkedIn profile updates, HubSpot campaign
+tracking and a conference follow-up, and the model filed all of them under
+`creator-platform` — including the exact card the duplicate report had been about.
+
+The title is on the line for `area` (§21: "Send a doc today" is unreadable alone
+and obviously work under a client meeting), and for `project` it is a trap. Both
+prompts now say so, with two worked rows that carry a meeting title and take a
+project from somewhere else.
+
+`onboarding` was also removed as a value: it collected "share the Slack link with 5
+content ideas" and "submit LinkedIn posts to Deepika" from a note titled *GTM
+Onboarding and Content Strategy*, because a person's own onboarding and a
+product's trial onboarding are not the same thing. It is `trial-onboarding` now.
+
+### One missing string cost a whole backfill
+
+`project` was added to the column list, the vocabulary, the prompt, the extraction
+schema and the Notion database — and not to `db.EDITABLE_FIELDS`. So
+`update_commitment` dropped every value on the floor **while still writing
+`tagged_at`**: the run reported "35 tagged", pushed 35 empty selects to Notion, and
+marked every row as decided so it would never be asked again. Three layers of
+silence over one omission.
+
+`EDITABLE_FIELDS` now spreads `tags.AXES` rather than listing the axes, and a test
+asserts every axis is writable. This is the same shape as the `_ADDED_COLUMNS`
+lesson: a new column has several homes, and the ones that fail quietly are the
+expensive ones.
+
+---
+
+## 27. A deleted note stays deleted
+
+A Wispr recording of **music** — 61 seconds of song lyrics picked up by the mic,
+finalised like any call, titled off its first words. It produced no commitments,
+which is the extraction prompt working, but it still sat on the board as a source.
+
+Deleting it is `notes.delete_note`, which already existed: rows go, the file moves
+to `~/.pkm/trash` rather than being unlinked, because a bad paste should be
+recoverable. What did not exist is the part that makes it stick.
+
+- **A delete has to survive the tick.** Wispr still holds the recording and
+  `flow.sqlite` is opened **read-only** by design, so nothing here can mark it
+  deleted upstream. Without an ignore list the next export rewrites the file and
+  the next ingest recreates the episode — the delete undoing itself within five
+  minutes, exactly like a sweep re-filing a card you dragged out.
+- **The list lives in `connector_state`, keyed by the note's id.** Not a column:
+  the episode row it refers to is gone, so this is a fact about a note that no
+  longer exists here.
+- **Checked in two places, on purpose.** Ingest refuses to make an episode, and the
+  Wispr export refuses to write the file at all — otherwise a note nobody wants
+  would sit in the inbox being rewritten every five minutes.
+- **Every run says so.** A file deliberately absent from the board is exactly the
+  state that looks like a bug in a month, so both the export and the ingest report
+  what they left out rather than staying quiet.
+- **`db.unignore_note` is the way back**, because a delete you regret is a normal
+  thing and the file is still in the trash.
+
+*Not in scope:* deleting the recording inside Wispr Flow (that database is read-only
+here, and reaching into another app's store is not this program's business), and any
+attempt to detect music automatically. The prompt already refuses to invent tasks
+from it, which is the outcome that matters.
+
+---
+
 ## Build order
 
 | | | |
@@ -1103,6 +1391,11 @@ whole point is that nothing moves it but you.
 | **Step 18** | Capture from the phone over Telegram (§20) | **done** |
 | **Step 19** | Tags: area, type, priority (§21) | **done** |
 | **Step 20** | Someday: a parked bucket you fill by hand (§22) | **done** |
+| **Step 21** | Dependency: the tasks that are not yours (§23) | **done** |
+| **Step 22** | Provenance: when a note was captured, and where from (§24) | **done** |
+| **Step 23** | One note extracted twice stops duplicating it (§25) | **done** |
+| **Step 24** | Projects: grouping a workstream without merging tasks (§26) | **done** |
+| **Step 25** | A deleted note stays deleted, tick and all (§27) | **done** |
 
 Step 4 was always conditional on step 2 proving worth it. It has, so this is the
 next real piece of work — though `sync --push` plus paste-into-the-UI has made

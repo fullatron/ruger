@@ -21,7 +21,7 @@ import subprocess
 from datetime import datetime
 from pathlib import Path
 
-from . import config, db, episodes, notes, sync
+from . import config, db, episodes, notes, provenance, sync
 
 # Generous on purpose: a capture is often a paragraph, sometimes several, and
 # dictation runs long because talking is faster than typing. ~20k characters is
@@ -57,7 +57,7 @@ def title_for(text: str, when: datetime | None = None) -> str:
 
 
 def write_note(text: str, when: datetime | None = None,
-               inbox: Path | None = None) -> Path:
+               inbox: Path | None = None, via: str | None = None) -> Path:
     """Write the captured text into the inbox as a capture-kind note.
 
     Body is the text exactly as given: the verbatim-quote check runs against these
@@ -90,12 +90,18 @@ def write_note(text: str, when: datetime | None = None,
         bump += 1
     stamp = path.stem.split("capture-", 1)[1]
 
+    # §24. The exact moment, and which box it was typed or dictated into. The
+    # time was always known here and survived only inside the filename, which is
+    # why every capture on the board read as a bare date.
+    route = provenance.normalise(via) or "capture"
     body = "\n".join([
         "---",
         f'title: "{notes._frontmatter_value(title)}"',
         f"date: {when.date().isoformat()}",
         "kind: capture",
         f"id: capture-{stamp}",
+        f"captured_at: {when.astimezone().isoformat(timespec='seconds')}",
+        f"via: {route}",
         "---",
         "",
         text,
@@ -167,7 +173,7 @@ def summarise(result: dict) -> str:
 def run(text: str, *, conn: sqlite3.Connection | None = None, push: bool = True,
         when: datetime | None = None, inbox: Path | None = None,
         extract_fn=None, mode: str = "auto", route_fn=None,
-        instruct_fn=None) -> dict:
+        instruct_fn=None, via: str | None = None) -> dict:
     """Capture text, extract tasks from it, and send them to Notion.
 
     `mode` is 'auto' (route it), 'create' or 'command'. Routing exists because one
@@ -194,7 +200,7 @@ def run(text: str, *, conn: sqlite3.Connection | None = None, push: bool = True,
             if own:
                 conn.close()
 
-    path = write_note(text, when=when, inbox=inbox)
+    path = write_note(text, when=when, inbox=inbox, via=via)
 
     own_conn = conn is None
     conn = conn or db.connect()

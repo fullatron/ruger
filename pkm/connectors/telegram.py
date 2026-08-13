@@ -231,7 +231,11 @@ def handle(update: dict, *, conn: sqlite3.Connection, push: bool = True,
                 "reason": "no text in the message"}
 
     try:
-        result = (capture_fn or capture.run)(text, conn=conn, push=push)
+        # §24. `via` is the one thing this transport knows that `capture.run`
+        # cannot work out for itself: the menu bar and the phone share every
+        # other line of that path, so without it a card cannot say which.
+        result = (capture_fn or capture.run)(text, conn=conn, push=push,
+                                             via="telegram")
     except capture.CaptureError as exc:
         # Deterministic and about the message itself — too long, or empty after
         # stripping. Retrying cannot change the answer, so acknowledge it and

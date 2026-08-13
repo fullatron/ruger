@@ -394,6 +394,52 @@ def meeting_date(row: sqlite3.Row | dict) -> str:
     return stamp.astimezone().date().isoformat()
 
 
+def meeting_times(row: sqlite3.Row | dict) -> tuple[str | None, str | None]:
+    """(started, ended) as local ISO timestamps. §24.
+
+    Wispr knows both to the millisecond and `meeting_date` throws all of it away
+    to return a calendar date, which is why a card could say "11 Aug" about a
+    call that ran from 00:19 to 00:27 and nothing could say more.
+
+    `createdAt` is the recording start, a UTC string; `endedAt` is the stop, epoch
+    milliseconds. Both are converted to local time, because the question a card
+    answers is "when was I in this call", and that is a wall clock.
+    """
+    get = (lambda k: row[k] if k in row.keys() else None) if isinstance(row, sqlite3.Row) \
+        else row.get
+
+    started = None
+    raw = str(get("createdAt") or "").strip()
+    if raw:
+        text = raw.replace(" +00:00", "+00:00").replace(" ", "T", 1)
+        try:
+            stamp = datetime.fromisoformat(text)
+        except ValueError:
+            stamp = None
+        if stamp is not None:
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            started = stamp.astimezone().isoformat(timespec="seconds")
+
+    ended = None
+    try:
+        ended_ms = int(get("endedAt"))
+    except (TypeError, ValueError):
+        ended_ms = 0
+    if ended_ms:
+        try:
+            ended = datetime.fromtimestamp(ended_ms / 1000).astimezone().isoformat(
+                timespec="seconds")
+        except (OSError, OverflowError, ValueError):
+            ended = None
+
+    # A stop before the start is a clock that cannot be trusted, so the span is
+    # dropped rather than rendered backwards on a card.
+    if started and ended and ended < started:
+        ended = None
+    return started, ended
+
+
 def to_note(row: sqlite3.Row | dict, meeting_dir: Path) -> tuple[str, str] | None:
     """Build (filename, contents). None when there is no transcript to file."""
     get = (lambda k: row[k] if k in row.keys() else None) if isinstance(row, sqlite3.Row) \
@@ -410,6 +456,15 @@ def to_note(row: sqlite3.Row | dict, meeting_dir: Path) -> tuple[str, str] | Non
 
     lines = ["---", f'title: "{scalar(title)}"', f"date: {date}",
              f"id: wispr-{get('id')}"]
+    # §24. The clock time, and the route. Written into the note rather than
+    # applied to the database directly, because the inbox file stays the durable
+    # artifact everything else is derived from (D2).
+    started, ended = meeting_times(row)
+    if started:
+        lines.append(f"captured_at: {started}")
+    if ended:
+        lines.append(f"ended_at: {ended}")
+    lines.append("via: wispr")
     if participants:
         lines.append("participants: [" + ", ".join(scalar(p) for p in participants) + "]")
     marker = source_of(meeting_dir)
@@ -456,19 +511,114 @@ def _stale(inbox: Path, note_id: str, keep: str) -> list[Path]:
     return out
 
 
+def backfill_notes(*, wispr_home: str | Path | None = None,
+                   inbox: Path | None = None, dry_run: bool = False) -> dict:
+    """Add `captured_at`/`ended_at`/`via` to Wispr notes already in the inbox (§24).
+
+    The one-off for notes written before those fields existed. It edits the inbox
+    FILE rather than the episode row, so the file stays the artifact everything
+    is derived from (D2) and an ordinary `pkm sync` carries the times into the
+    database — no second write path into `episodes`.
+
+    Safe to run against a live board: only frontmatter is touched, and the
+    content hash is computed over the body, so nothing re-extracts and no Notion
+    card is rebuilt.
+
+    A meeting Wispr has since deleted is reported, not guessed at. Its note keeps
+    the calendar date it always had.
+    """
+    from .inbox import MARKDOWN_SUFFIXES, parse_frontmatter
+
+    base = home(wispr_home)
+    target = Path(inbox).expanduser() if inbox else config.INBOX
+    stats = {"notes": 0, "written": 0, "already": 0, "unknown": [], "files": []}
+    if not target.exists():
+        return stats
+
+    conn = connect(base)
+    try:
+        conn.row_factory = sqlite3.Row
+        for path in sorted(target.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in MARKDOWN_SUFFIXES:
+                continue
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            fields, _ = parse_frontmatter(text)
+            note_id = str(fields.get("id") or "")
+            if not note_id.startswith("wispr-"):
+                continue
+            stats["notes"] += 1
+            if fields.get("captured_at"):
+                stats["already"] += 1
+                continue
+
+            row = conn.execute("SELECT * FROM Meetings WHERE id = ?",
+                               (note_id.split("wispr-", 1)[1],)).fetchone()
+            started, ended = meeting_times(row) if row is not None else (None, None)
+            if not started and not ended:
+                stats["unknown"].append(path.name)
+                continue
+
+            added = [f"captured_at: {started}"] if started else []
+            if ended:
+                added.append(f"ended_at: {ended}")
+            if not fields.get("via"):
+                added.append("via: wispr")
+            stats["files"].append({"file": path.name, "captured_at": started,
+                                   "ended_at": ended})
+            if dry_run:
+                continue
+            path.write_text(_with_frontmatter(text, added), encoding="utf-8")
+            stats["written"] += 1
+    finally:
+        conn.close()
+    return stats
+
+
+def _with_frontmatter(text: str, lines: list[str]) -> str:
+    """Insert lines into an existing frontmatter block, leaving the body alone.
+
+    The body is untouched byte for byte, which is what keeps the verbatim-quote
+    check and the content hash valid — a rewrite that reflowed the transcript
+    would invalidate every stored quote in the note.
+    """
+    if not lines:
+        return text
+    parts = text.split("\n")
+    if parts[0].strip() != "---":
+        # No frontmatter to extend. Refuse rather than inventing a block: this
+        # runs over files a person may have hand-written.
+        return text
+    for i, line in enumerate(parts[1:], start=1):
+        if line.strip() == "---":
+            return "\n".join(parts[:i] + lines + parts[i:])
+    return text
+
+
 def export(
     *,
     wispr_home: str | Path | None = None,
     inbox: Path | None = None,
     limit: int | None = None,
     dry_run: bool = False,
+    ignore: set[str] | None = None,
 ) -> dict:
-    """Write every finished Wispr meeting into the inbox. Idempotent."""
+    """Write every finished Wispr meeting into the inbox. Idempotent.
+
+    `ignore` holds `wispr-<uuid>` ids a person deleted (§27). Checked here as well
+    as at ingest, so a recording that should not be on the board does not sit in
+    the inbox being rewritten every five minutes either. Wispr's own database is
+    opened read-only and never edited, so this list is the only place the decision
+    can live.
+    """
     base = home(wispr_home)
     target = Path(inbox).expanduser() if inbox else config.INBOX
+    ignore = ignore or set()
 
     stats = {"meetings": 0, "written": 0, "unchanged": 0, "skipped": [],
-             "removed": [], "files": []}
+             "removed": [], "files": [], "ignored": []}
 
     conn = connect(base)
     try:
@@ -481,6 +631,14 @@ def export(
 
     for row in rows:
         stats["meetings"] += 1
+        if f"wispr-{row['id']}" in ignore:
+            stats["ignored"].append(str(row["title"] or row["id"]))
+            # And take the file with it if a previous run wrote one.
+            for old in _stale(target, f"wispr-{row['id']}", ""):
+                stats["removed"].append(old.name)
+                if not dry_run:
+                    old.unlink()
+            continue
         meeting_dir = base / "meetings" / str(row["id"])
         built = to_note(row, meeting_dir)
         if built is None:

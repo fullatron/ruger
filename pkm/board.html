@@ -1124,7 +1124,10 @@ const echoes = (a, b) => {
  *  source line was repeating the task back at you a third time. */
 function sourceOf(e) {
   const meeting = String(e.meeting || "");
-  const label = /^capture\s*·/i.test(meeting) ? "Capture" : meeting;
+  // §24: for a capture the title is the task again, so the route is the useful
+  // thing to show — and it is the same wording the Notion card carries, because
+  // one fact under two names is how a board stops being traceable.
+  const label = /^capture\s*·/i.test(meeting) ? (e.via_label || "Capture") : meeting;
   return [e.speaker, label].filter(Boolean).filter((s) => !echoes(s, e.task));
 }
 
@@ -1429,6 +1432,11 @@ function tagChipsHTML(t) {
   return [
     t.area ? `<span class="chip tag area-${esc(t.area)}">${esc(t.area)}</span>` : "",
     t.type ? `<span class="chip tag">${esc(t.type)}</span>` : "",
+    // §26. The project reads FIRST among the muted chips in the eye's order of
+    // interest, because it is the thing you scan for when a board has forty rows
+    // — but it stays muted. Four coloured chips per row is the paint chart §21
+    // warns about, and the thing you scan for stops standing out.
+    t.project ? `<span class="chip tag">${esc(t.project)}</span>` : "",
     t.priority ? `<span class="chip tag prio-${esc(t.priority)}">${esc(t.priority)}</span>` : "",
   ].join("");
 }
@@ -1865,7 +1873,19 @@ function renderPeek(t) {
       <div class="k">📄 From</div>
       <div class="v">
         <a href="#" class="pick" data-source="${t.episode_id}">${esc(t.meeting || "Untitled")}</a>
-        <span class="muted">${esc(t.meeting_date || "")}</span>
+        ${t.via_label ? `<span class="chip ghost">${esc(t.via_label)}</span>` : ""}
+      </div>
+    </div>
+
+    <div class="prop">
+      <div class="k">🕑 Captured</div>
+      <div class="v">
+        <!-- Rendered server-side (§24): the route vocabulary and the timestamp
+             formatting live in provenance.py, and a second copy here would
+             disagree with it by the next edit. -->
+        <span class="${t.captured_at ? "" : "muted"}">${esc(t.captured || t.meeting_date || "Unknown")}</span>
+        ${(t.participants || []).length
+          ? `<span class="muted">with ${t.participants.map(esc).join(", ")}</span>` : ""}
       </div>
     </div>
 

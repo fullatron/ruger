@@ -24,10 +24,16 @@ from pathlib import Path
 
 VOCAB_PATH = Path(__file__).resolve().parent / "prompts" / "tags.md"
 
-# The axes, in the order they read on a card. Adding a fourth means a column in
+# The axes, in the order they read on a card. Adding one means a column in
 # `db._ADDED_COLUMNS`, a heading in tags.md and a Notion property — the list here
 # is not the only place, and pretending otherwise would break a live board.
-AXES = ("area", "type", "priority")
+#
+# `project` is the fourth, added for §26. It is the odd one out in a way worth
+# knowing: `area`, `type` and `priority` are vocabularies about the *kind* of work
+# and change almost never, while a project list is a picture of what you happen to
+# be doing and will be edited as often as the work turns over. Same machinery,
+# different lifetime.
+AXES = ("area", "type", "priority", "project")
 
 # Only used when the vocabulary file is missing or unreadable. Not a copy of the
 # file to fall back on cheerfully: it keeps `pkm sync` working rather than
@@ -36,6 +42,11 @@ _FALLBACK = {
     "area": ("personal", "work"),
     "type": ("content", "research", "ops", "positioning"),
     "priority": ("P0", "P1", "P2"),
+    # Empty on purpose: there is no sensible built-in list of somebody's projects,
+    # and inventing one would put a wrong grouping on every card if the file went
+    # missing. An empty vocabulary means `normalise` refuses everything, so the
+    # axis reads as untagged rather than as wrong.
+    "project": (),
 }
 
 # `## area` opens a section; the values are the first cell of each table row.
@@ -104,7 +115,14 @@ def problems(path: Path | None = None) -> list[str]:
     out = []
     vocab = load(path=target)
     for axis in AXES:
-        if vocab[axis] == _FALLBACK[axis] and axis not in _raw_sections(target):
+        if axis in _raw_sections(target) or vocab[axis] != _FALLBACK[axis]:
+            continue
+        if not _FALLBACK[axis]:
+            # No built-in list to fall back ON, so the axis is simply off. Said
+            # plainly, because a silently disabled axis reads as a broken model.
+            out.append(f"no `## {axis}` section in {target.name}, so nothing is "
+                       f"tagged with a {axis}")
+        else:
             out.append(f"no `## {axis}` section in {target.name}, using the built-in list")
     return out
 
@@ -174,6 +192,11 @@ def for_prompt(vocab: dict | None = None) -> str:
     lines = []
     for axis in AXES:
         options = vocab.get(axis) or ()
+        # An axis with no values is left out of the prompt entirely. Offering
+        # "`project`:  | `null`" invites the model to fill the gap with something
+        # of its own, which is the sprawl the closed list exists to prevent (§26).
+        if not options:
+            continue
         lines.append(f"- `{axis}`: " + " | ".join(f"`{o}`" for o in options)
                      + " | `null`")
     return "\n".join(lines)

@@ -29,7 +29,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-from .. import config, db
+from .. import config, db, provenance
 
 API = "https://api.notion.com/v1"
 
@@ -60,7 +60,9 @@ STATUS_PROP = "Status"
 AREA_PROP = "Area"
 TYPE_PROP = "Type"
 PRIORITY_PROP = "Priority"
-TAG_PROPS = {"area": AREA_PROP, "type": TYPE_PROP, "priority": PRIORITY_PROP}
+PROJECT_PROP = "Project"
+TAG_PROPS = {"area": AREA_PROP, "type": TYPE_PROP, "priority": PRIORITY_PROP,
+             "project": PROJECT_PROP}
 
 STATUS_TO_NOTION = {"todo": "To do", "doing": "In progress", "done": "Done"}
 
@@ -86,6 +88,22 @@ DEFERRED_OPTION = "Someday"
 DEFERRED_NAMES = {"someday", "some day", "later", "eventually", "opportunistic",
                   "when i can"}
 
+# §23. Somebody else's promise. One stand-up puts ten of them on the board and
+# they arrive in the same column as your own work, which is where a list stops
+# being read. So they are filed here on the way in, from `direction = 'theirs'` —
+# a fact extraction already decided and stored, not a tag re-guessed every run.
+#
+# Locally it is a `dependency_at` stamp on a row that stays `todo`, the third
+# time for the same reason: the status CHECK cannot be widened under a live
+# database.
+#
+# "Blocked" is deliberately NOT one of the names below. Your own task can be
+# blocked — on a decision, on a build, on nothing in particular — and folding
+# that column in here would quietly file your work as somebody else's.
+DEPENDENCY_OPTION = "Dependency"
+DEPENDENCY_NAMES = {"dependency", "dependencies", "waiting on", "waiting for",
+                    "waiting", "waiting on them"}
+
 # How long a card sits in Done before it is filed away.
 ARCHIVE_AFTER_DAYS = 3
 
@@ -108,6 +126,11 @@ STATUS_ALIASES = {
     # `deferred_at`, tracked by option name, exactly as Archive is.
     "someday": "todo", "some day": "todo", "later": "todo",
     "eventually": "todo", "opportunistic": "todo", "when i can": "todo",
+    # §23. A dependency is open work too — it is just not yours. Same reasoning:
+    # without these, every card this code files would read back as unrecognised
+    # and be counted `unreadable` on every pull.
+    "dependency": "todo", "dependencies": "todo", "waiting on": "todo",
+    "waiting for": "todo", "waiting": "todo", "waiting on them": "todo",
 }
 
 # D3's mine/theirs survives the trip as Notion's own chip colours.
@@ -118,6 +141,12 @@ SCHEMA = {
         # the parked bucket belongs at the left edge where it is glanced at
         # rather than worked through.
         {"name": DEFERRED_OPTION, "color": "purple"},
+        # §23 next, and to the LEFT of your own work: the point of the column is
+        # that you can see it without reading through it. Brown because the two
+        # colours that would read better are taken and mean something else —
+        # green is Done and red is overdue — and a bucket you glance at must not
+        # be the loudest thing on the board.
+        {"name": DEPENDENCY_OPTION, "color": "brown"},
         {"name": "To do", "color": "default"},
         {"name": "In progress", "color": "blue"},
         {"name": "Done", "color": "green"},
@@ -133,9 +162,21 @@ SCHEMA = {
     "Evidence": {"rich_text": {}},
     "Meeting": {"rich_text": {}},
     "Met on": {"date": {}},
+    # §24. Where the note came in from, which used to be a two-value column
+    # ("Extracted" or not) and now names the actual route. Options are declared
+    # for the colours only: a `select` — unlike a `status` — creates a missing
+    # option on first write, so a card is never blocked on this list being
+    # current. "Extracted" stays out on a new board and stays valid on an old
+    # one, where cards still sit in it until the §24 backfill runs.
     "Source": {"select": {"options": [
-        {"name": "Extracted", "color": "default"},
-        {"name": "Added by hand", "color": "orange"},
+        {"name": provenance.VIA["wispr"], "color": "blue"},
+        {"name": provenance.VIA["telegram"], "color": "green"},
+        {"name": provenance.VIA["menubar"], "color": "purple"},
+        {"name": provenance.VIA["board"], "color": "pink"},
+        {"name": provenance.VIA["cli"], "color": "brown"},
+        {"name": provenance.VIA["capture"], "color": "yellow"},
+        {"name": provenance.VIA["inbox"], "color": "default"},
+        {"name": provenance.VIA["hand"], "color": "orange"},
     ]}},
     # §21. `select` rather than `multi_select`: each axis holds at most one value,
     # and a single select is what Notion can group a board view by. Unlike
@@ -161,6 +202,11 @@ SCHEMA = {
         {"name": "P1", "color": "orange"},
         {"name": "P2", "color": "default"},
     ]}},
+    # §26. Declared with NO options, unlike the three above. A project list is a
+    # picture of current work that a human edits in tags.md, and a select creates
+    # a missing option on first write — so pinning colours here would mean editing
+    # code every time a project starts. Notion picks the colours.
+    PROJECT_PROP: {"select": {}},
     ID_PROP: {"number": {"format": "number"}},
 }
 
@@ -269,6 +315,38 @@ def _date(value: str | None) -> dict | None:
     return {"start": value} if value else None
 
 
+def source_option(row: sqlite3.Row | dict) -> str:
+    """Which route this card came in by, spelled for the Source column (§24).
+
+    A task typed into the board has no note and no route, so `origin` answers it.
+    Everything else prefers the recorded `via` and falls back to what the note's
+    id proves — never to a guess, so a capture from before routes were recorded
+    reads as "Capture" rather than claiming a device.
+    """
+    row = dict(row)
+    route = provenance.normalise(row.get("via")) or provenance.infer(
+        row.get("episode_external_id"), row.get("kind"), row.get("origin"))
+    return provenance.label(route) or provenance.VIA["inbox"]
+
+
+def provenance_properties(row: sqlite3.Row | dict) -> dict:
+    """The two fields that say when a note happened and where it came from.
+
+    Split out of `content_properties` because the §24 backfill sends exactly
+    these and nothing else: 120 cards already existed when the fields arrived,
+    and a `push --resend` to fill them in would rewrite every content property
+    and revert anything renamed in Notion (§12). Same reasoning as `send_tags`.
+    """
+    row = dict(row)
+    return {
+        # The clock time when we have it, the calendar date when we do not. A
+        # Notion date property stores either, so the column stays sortable and a
+        # card that only ever knew a date is not given a fictional 00:00.
+        "Met on": {"date": _date(row.get("captured_at") or row.get("meeting_date"))},
+        "Source": {"select": {"name": source_option(row)}},
+    }
+
+
 def content_properties(row: sqlite3.Row | dict) -> dict:
     """Everything push owns. Deliberately excludes Status (Notion owns that)."""
     row = dict(row)
@@ -287,9 +365,9 @@ def content_properties(row: sqlite3.Row | dict) -> dict:
             if quote else ""
         )},
         "Meeting": {"rich_text": _text(row.get("meeting"))},
-        "Met on": {"date": _date(row.get("meeting_date"))},
-        "Source": {"select": {"name": "Added by hand"
-                              if row.get("origin") == "manual" else "Extracted"}},
+        # §24. `Met on` and `Source` live in one place now, because the backfill
+        # sends them on their own and two copies would drift.
+        **provenance_properties(row),
         ID_PROP: {"number": int(row["id"])},
         # §21. `{"select": None}` is how Notion clears a select, and it is the
         # right payload for an untagged row: an omitted key would leave whatever
@@ -342,8 +420,12 @@ def page_body(row: sqlite3.Row | dict) -> list:
             )},
         })
 
+    # §24. Who said it, then when it was said, by what route, in which note, with
+    # whom. The old line was speaker · meeting · date, which could not answer
+    # "what was this conversation" without opening the transcript — the question
+    # that prompted all of this.
     trail = " · ".join(filter(None, [
-        row.get("speaker"), row.get("meeting"), row.get("meeting_date"),
+        row.get("speaker"), provenance.describe(row),
     ]))
     blocks.append({
         "object": "block", "type": "paragraph",
@@ -411,12 +493,46 @@ def is_deferred(page_or_name: dict | str) -> bool:
     return name.strip().lower() in DEFERRED_NAMES
 
 
+def is_dependency(page_or_name: dict | str) -> bool:
+    """Is this option (or page) sitting in the §23 someone-else column?
+
+    By name, for the third time and the same reason: Dependency aliases to `todo`
+    on the way in, so `read_status` cannot tell it from Not started. See
+    `is_archived` and `is_deferred`.
+    """
+    name = (page_or_name if isinstance(page_or_name, str)
+            else read_status_name(page_or_name))
+    return name.strip().lower() in DEPENDENCY_NAMES
+
+
 def archive_option(profile: dict) -> str:
     """This database's own word for the archive column, or '' if it has none."""
     for option in profile.get("status_options") or []:
         if option.strip().lower() in ARCHIVE_NAMES:
             return option
     return ""
+
+
+def dependency_option(profile: dict) -> str:
+    """This database's own word for the dependency column, or '' if it has none."""
+    for option in profile.get("status_options") or []:
+        if is_dependency(option):
+            return option
+    return ""
+
+
+def dependency_payload(profile: dict) -> dict | None:
+    """The Status write that files a card under Dependency, in this board's shape.
+
+    None when the board has no such option, and every caller then falls back to
+    the ordinary status: a card that lands in Not started is a card you can move,
+    and a card that 400'd never arrived at all. Same trade as `status_payload`.
+    """
+    prop, kind = profile.get("status_prop"), profile.get("status_type")
+    option = dependency_option(profile)
+    if not prop or not kind or not option:
+        return None
+    return {prop: {kind: {"name": option}}}
 
 
 def read_ruger_id(page: dict) -> int | None:
@@ -660,6 +776,84 @@ def ensure_deferred_option(database_id: str | None = None) -> dict:
             "property": prop, "type": kind}
 
 
+def ensure_dependency_option(database_id: str | None = None) -> dict:
+    """Give the board somewhere to put somebody else's promises (§23).
+
+    Placed immediately after the parked bucket when there is one, so the two
+    columns you do not work through sit together at the left edge and your own
+    work starts where it always did. Option order inside the array IS honoured,
+    including on a `status` property — measured 2026-08-10, see §22 — but the
+    group Notion files a new option under still cannot be changed over the API,
+    so this reads the database back and reports the position it actually got
+    rather than believing the 200.
+
+    Returns {'option', 'created', 'position', 'after', 'options', 'note',
+             'property', 'type'}. `after` is the option this one landed behind,
+    which is what tells you whether the board reads the way it should.
+    """
+    database_id = config.notion_id(database_id) or _database()
+    prop, kind, spec = _status_spec(database_id)
+
+    def names() -> list[str]:
+        _p, _k, current = _status_spec(database_id)
+        return [o.get("name", "") for o in current.get("options") or []]
+
+    existing = next((o.get("name", "") for o in spec.get("options") or []
+                     if is_dependency(o.get("name", ""))), "")
+    created = False
+    if not existing:
+        # The whole existing list goes back with it. A select **replaces** the
+        # list it is given, so an option left out is deleted and every card
+        # sitting in it loses its status (§18). Identify by id where there is one
+        # and by name otherwise; never drop an entry for want of a field.
+        options = [{k: v for k, v in (("id", o.get("id")), ("name", o.get("name")),
+                                      ("color", o.get("color"))) if v}
+                   for o in spec.get("options") or []]
+        # After Someday if it exists, otherwise first. Both are buckets you do
+        # not read through, and splitting them puts one on either side of your
+        # own work.
+        parked = next((i for i, o in enumerate(options)
+                       if is_deferred(o.get("name", ""))), -1)
+        at = parked + 1
+        wanted = options[:at] + [{"name": DEPENDENCY_OPTION, "color": "brown"}] \
+            + options[at:]
+        _request("PATCH", f"/databases/{database_id}", {"properties": {
+            prop: {kind: {"options": wanted}}}})
+        after_names = names()
+        existing = next((n for n in after_names if is_dependency(n)), "")
+        if not existing:
+            raise NotionError(
+                f"Notion accepted the change but the {prop} column still has no "
+                f"{DEPENDENCY_OPTION} option. Add one by hand in Notion: open the "
+                f"{prop} property, then Edit property, then + Add option."
+            )
+        created = True
+        # Nothing may have been lost, but say so if it was rather than finding out
+        # later from a card with no status.
+        lost = [o["name"] for o in options
+                if o.get("name") and o["name"] not in after_names]
+        if lost:
+            raise NotionError(
+                f"the {prop} column lost option(s) {', '.join(lost)} while adding "
+                f"{DEPENDENCY_OPTION}. Re-add them in Notion; cards that sat in "
+                f"them have no status now."
+            )
+
+    current = names()
+    position = current.index(existing) + 1 if existing in current else 0
+    behind = current[position - 2] if position > 1 else ""
+
+    note = ""
+    if position > 1 and not is_deferred(behind):
+        note = (f"“{existing}” is option {position} of {len(current)} in the {prop} "
+                f"property, behind “{behind}”. Notion groups a “{kind}” column and "
+                f"will not let the API move an option between groups, so drag it "
+                f"left in the {prop} property once and it will stay there.")
+    return {"option": existing, "created": created, "position": position,
+            "after": behind, "options": current, "note": note,
+            "property": prop, "type": kind}
+
+
 def title_property(database_id: str) -> str:
     """Whatever the database calls its title column."""
     return board_profile(database_id)["title"]
@@ -735,9 +929,15 @@ def status_payload(local: str, profile: dict) -> dict | None:
         # aliases to `todo`, so without this guard a board whose only todo-ish
         # option was Someday would park every new task the moment it arrived —
         # and §22 says nothing Ruger creates is ever put there.
+        # Dependency (§23) is excluded on the same grounds and it is not
+        # redundant: it also aliases to `todo`, so a board offering it would
+        # otherwise file YOUR OWN work as somebody else's. Nothing reaches that
+        # column except through `dependency_payload`, which asks first whether
+        # the row is theirs.
         pick = next((o for o in options
                      if STATUS_ALIASES.get(o.strip().lower()) == local
-                     and not is_archived(o) and not is_deferred(o)), None)
+                     and not is_archived(o) and not is_deferred(o)
+                     and not is_dependency(o)), None)
     if pick is None and not options:
         pick = wanted
     if pick is None:
@@ -756,6 +956,134 @@ def _database() -> str:
             "PKM_NOTION_DB."
         )
     return database_id
+
+
+def send_provenance(conn: sqlite3.Connection, ids: set[int] | None = None, *,
+                    dry_run: bool = False, limit: int | None = None) -> dict:
+    """PATCH `Met on` and `Source` onto pages that already exist (§24).
+
+    The one-off for a board that predates the fields. Not `push(resend=True)`,
+    and the difference is the whole point: a resend rewrites every content
+    property, so a card whose title you fixed in Notion would revert — the exact
+    bug §12 exists to prevent. Only these two columns move, exactly as
+    `send_tags` moves only the three tag columns.
+
+    The page BODY is deliberately not touched. Its provenance line is written at
+    creation, and appending a second one to 120 pages would leave every card
+    carrying two lines that disagree — the properties carry the fact, and a card
+    created from here on gets the line as well.
+    """
+    stats = {"candidates": 0, "sent": 0, "failed": 0, "errors": [], "changed": []}
+
+    rows = [r for r in db.commitments_to_push(conn) if r["external_id"]]
+    if ids is not None:
+        rows = [r for r in rows if int(r["id"]) in ids]
+    if limit:
+        rows = rows[:limit]
+    stats["candidates"] = len(rows)
+    if not rows:
+        return stats
+
+    profile = board_profile()
+    for row in rows:
+        payload = fit(provenance_properties(row), profile)
+        if not payload:
+            continue
+        stats["changed"].append({
+            "id": int(row["id"]), "task": row["task"],
+            "when": provenance.when(row["captured_at"], row["ended_at"],
+                                    row["meeting_date"]),
+            "via": source_option(row), "url": row["external_url"],
+        })
+        if dry_run:
+            continue
+        try:
+            _request("PATCH", f"/pages/{row['external_id']}",
+                     {"properties": payload})
+            stats["sent"] += 1
+        except NotionError as exc:
+            # One card Notion will not take must not strand the rest.
+            stats["failed"] += 1
+            stats["errors"].append(f"{row['task'][:60]}: {exc}")
+        time.sleep(GAP)
+
+    return stats
+
+
+SOURCE_PROP = "Source"
+
+
+def stale_source_options(database_id: str | None = None) -> dict:
+    """Source options that no card is sitting in and no route writes any more.
+
+    For a rename (§24). Changing a label writes a new option and leaves the old
+    one behind, so the filter dropdown keeps offering "Capture" long after the
+    last card left it — and a stale option in a picker is exactly the kind of
+    thing that makes a board untrustworthy.
+
+    **Emptiness is measured, not assumed.** Every page is read and counted first,
+    because deleting a select option deletes the status of every card in it (§18),
+    and this is the one operation here that cannot be undone by writing again.
+    """
+    database_id = config.notion_id(database_id) or _database()
+    props = (_request("GET", f"/databases/{database_id}").get("properties") or {})
+    spec = (props.get(SOURCE_PROP) or {}).get("select") or {}
+    options = [o for o in spec.get("options") or []]
+
+    held: dict[str, int] = {}
+    for page in all_pages(database_id):
+        chosen = (_prop(page, SOURCE_PROP).get("select") or {}).get("name")
+        if chosen:
+            held[chosen] = held.get(chosen, 0) + 1
+
+    current = set(provenance.VIA.values())
+    stale = [o.get("name", "") for o in options
+             if o.get("name") not in current and not held.get(o.get("name", ""))]
+    return {"options": [o.get("name", "") for o in options], "held": held,
+             "stale": stale, "kept": sorted(n for n in held if n not in current)}
+
+
+def drop_source_options(names: set[str], database_id: str | None = None) -> list[str]:
+    """Remove named options from the Source column. Verified empty by the caller.
+
+    Sends the full remaining list, because a select **replaces** what it is given
+    (§18) — which is what makes this possible at all and what makes it dangerous:
+    every option that must survive has to be in the payload.
+    """
+    if not names:
+        return []
+    database_id = config.notion_id(database_id) or _database()
+    props = (_request("GET", f"/databases/{database_id}").get("properties") or {})
+    spec = (props.get(SOURCE_PROP) or {}).get("select") or {}
+
+    keep = [{k: v for k, v in (("id", o.get("id")), ("name", o.get("name")),
+                               ("color", o.get("color"))) if v}
+            for o in spec.get("options") or [] if o.get("name") not in names]
+    _request("PATCH", f"/databases/{database_id}",
+             {"properties": {SOURCE_PROP: {"select": {"options": keep}}}})
+
+    after = {o.get("name") for o in
+             (((_request("GET", f"/databases/{database_id}").get("properties") or {})
+               .get(SOURCE_PROP) or {}).get("select") or {}).get("options") or []}
+    # Judge by what came back, not by the 200 — the same rule the archive and
+    # dependency option writers follow.
+    return sorted(n for n in names if n not in after)
+
+
+def files_as_dependency(row: sqlite3.Row | dict) -> bool:
+    """Is this row somebody else's open promise, not filed yet? (§23)
+
+    The row-level twin of `db.commitments_to_file_as_dependency`, for the page
+    that does not exist yet. The two must agree: a rule that says yes at creation
+    and no on the sweep — or the reverse — puts a card in a different column
+    depending on which path happened to reach it first.
+    """
+    row = dict(row)
+    return (row.get("direction") == "theirs"
+            and row.get("status") == "todo"
+            and not row.get("deferred_at")
+            and not row.get("archived_at")
+            and not row.get("dependency_at"))
 
 
 def send_tags(conn: sqlite3.Connection, ids: set[int], *,
@@ -842,7 +1170,7 @@ def push(conn: sqlite3.Connection, *, dry_run: bool = False,
     title = profile["title"]
 
     stats = {"total": len(rows), "created": 0, "updated": 0, "skipped": 0,
-             "failed": 0, "errors": [], "plan": [], "url": ""}
+             "failed": 0, "filed": 0, "errors": [], "plan": [], "url": ""}
 
     for row in rows:
         properties = content_properties(row)
@@ -866,6 +1194,9 @@ def push(conn: sqlite3.Connection, *, dry_run: bool = False,
             "id": int(row["id"]), "action": action, "task": row["task"],
             "owner": row["owner"], "status": row["status"],
             "due_date": row["due_date"], "url": row["external_url"],
+            # Knowable without reading the database, so a dry run can say where
+            # a card is going to land and not only that it is going.
+            "dependency": action == "create" and files_as_dependency(row),
         })
         if dry_run:
             key = {"create": "created", "skip": "skipped"}.get(action, "updated")
@@ -905,6 +1236,13 @@ def push(conn: sqlite3.Connection, *, dry_run: bool = False,
                 # Status is set here and only here. Every later push leaves it
                 # alone so a card the human dragged stays where they put it.
                 opening = status_payload(row["status"], profile)
+                # §23. Somebody else's promise opens in the Dependency column
+                # rather than next to your own work. At creation, because a card
+                # that has to be moved afterwards has already been in the way
+                # once — which is the entire complaint the column answers.
+                filed = files_as_dependency(row) and dependency_payload(profile)
+                if filed:
+                    opening = filed
                 if opening:
                     properties.update(opening)
                 page = _request("POST", "/pages", {
@@ -915,9 +1253,13 @@ def push(conn: sqlite3.Connection, *, dry_run: bool = False,
                 with db.transaction(conn):
                     db.mark_pushed(conn, int(row["id"]), page.get("id", ""),
                                    page.get("url"))
+                    if filed:
+                        db.mark_dependency(conn, int(row["id"]))
                     db.log_event(conn, "created", row["task"],
                                  commitment_id=int(row["id"]),
-                                 detail=f"opened as {row['status']}",
+                                 detail=(f"opened under {dependency_option(profile)}"
+                                         f", owed by {row['owner'] or 'someone else'}"
+                                         if filed else f"opened as {row['status']}"),
                                  external_url=page.get("url"))
                 # Steps added before the page existed have been waiting for a
                 # body to be appended to (§13).
@@ -930,6 +1272,8 @@ def push(conn: sqlite3.Connection, *, dry_run: bool = False,
                         for subtask, block_id in zip(waiting, blocks):
                             db.mark_subtask_block(conn, int(subtask["id"]), block_id)
                 stats["created"] += 1
+                if filed:
+                    stats["filed"] += 1
         except NotionError as exc:
             # One bad row must not abandon the rest of the board.
             stats["failed"] += 1
@@ -1018,6 +1362,77 @@ def sweep(conn: sqlite3.Connection, *, days: int = ARCHIVE_AFTER_DAYS,
     return stats
 
 
+# --- dependencies (§23) -------------------------------------------------------
+
+
+def file_dependencies(conn: sqlite3.Connection, *, dry_run: bool = False,
+                      limit: int | None = None) -> dict:
+    """Move somebody else's open promises into the Dependency column.
+
+    Push files a card at creation, so this exists for the ones that were already
+    on the board when the column arrived, for a row whose owner you corrected on
+    the local board afterwards, and for a create whose Notion call failed.
+
+    The third deliberate exception to D9's "Notion owns status", and narrow in the
+    same way the archive sweep is: only rows still `todo`, only rows extraction
+    marked as somebody else's, only ever *into* the column, and **never twice**.
+    That last one is what keeps the timer from arguing with you — drag a card back
+    into Not started because you have taken the job on, and the stamp it already
+    carries means nothing will move it again.
+
+    Cheap when there is nothing to do: the candidate query is one read and it
+    returns before any HTTP call, so an idle tick costs no API traffic.
+    """
+    stats = {"candidates": 0, "option": "", "filed": 0, "failed": 0,
+             "ready": True, "note": "", "errors": [], "moved": []}
+
+    rows = db.commitments_to_file_as_dependency(conn, limit=limit)
+    stats["candidates"] = len(rows)
+    if not rows:
+        return stats
+
+    profile = board_profile()
+    option = dependency_option(profile)
+    if not option:
+        # Refuse rather than improvise, exactly as the archive sweep does:
+        # writing an option that does not exist is a 400 per card, and picking a
+        # different column would be a decision nobody asked for.
+        stats["ready"] = False
+        stats["note"] = (
+            f"the Status column has no {DEPENDENCY_OPTION} option, so there is "
+            f"nowhere to file {len(rows)} card(s) somebody else owes you. Run "
+            f"`python -m pkm depends --setup`."
+        )
+        return stats
+
+    stats["option"] = option
+    payload = dependency_payload(profile) or {}
+
+    for row in rows:
+        stats["moved"].append({"id": int(row["id"]), "task": row["task"],
+                               "owner": row["owner"], "url": row["external_url"]})
+        if dry_run:
+            continue
+        try:
+            _request("PATCH", f"/pages/{row['external_id']}",
+                     {"properties": payload})
+            with db.transaction(conn):
+                db.mark_dependency(conn, int(row["id"]))
+                db.log_event(conn, "status", row["task"],
+                             commitment_id=int(row["id"]),
+                             detail=f"moved to {option}, owed by "
+                                    f"{row['owner'] or 'someone else'}",
+                             external_url=row["external_url"])
+            stats["filed"] += 1
+        except NotionError as exc:
+            # One card Notion will not take must not strand the rest.
+            stats["failed"] += 1
+            stats["errors"].append(f"{row['task'][:60]}: {exc}")
+        time.sleep(GAP)
+
+    return stats
+
+
 # --- pull --------------------------------------------------------------------
 
 
@@ -1066,7 +1481,7 @@ def pull(conn: sqlite3.Connection, *, dry_run: bool = False,
     stats = {"pages": len(pages), "changed": 0, "unchanged": 0, "orphaned": 0,
              "archived": 0, "unlinked": 0, "unreadable": 0, "moves": [],
              "orphans": [], "forgotten": 0, "kept": [], "filed": 0, "unfiled": 0,
-             "parked": 0, "unparked": 0}
+             "parked": 0, "unparked": 0, "depends": 0}
 
     seen: set[int] = set()
     for page in pages:
@@ -1135,6 +1550,23 @@ def pull(conn: sqlite3.Connection, *, dry_run: bool = False,
                                  detail=f"taken out of {DEFERRED_OPTION}",
                                  external_url=row["external_url"])
                 stats["unparked"] += 1
+
+            # §23. A card YOU dragged into Dependency — your own task that turned
+            # out to be waiting on somebody — gets the same stamp, so the counts
+            # agree with the board you are looking at.
+            #
+            # One direction only, and that is the difference from Someday above.
+            # There is no "taken back out" branch, because the stamp does not
+            # record where the card sits: it records that it was filed once, and
+            # that is what stops `file_dependencies` moving it back on the next
+            # tick. So this fires once per card and never again.
+            if is_dependency(page) and not row["dependency_at"]:
+                with db.transaction(conn):
+                    db.mark_dependency(conn, cid)
+                    db.log_event(conn, "status", row["task"], commitment_id=cid,
+                                 detail=f"filed under {DEPENDENCY_OPTION} in Notion",
+                                 external_url=row["external_url"])
+                stats["depends"] += 1
 
         if not dry_run and status == "done":
             filed, was = is_archived(page), bool(row["archived_at"])

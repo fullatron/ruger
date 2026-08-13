@@ -114,6 +114,68 @@ def main() -> None:
         check("undated falls back to mtime", by_title["Coffee with Omar"]["date_source"], "mtime")
         check("frontmatter id wins over path", by_title["Weekly with Maya"]["external_id"], "fixture-weekly-maya")
 
+        print("\n§24 — when it was captured, and where it came from:")
+        # A file somebody dropped in the inbox is exactly that, and its bare date
+        # is not turned into a clock time.
+        check("a plain file has no capture time",
+              by_title["Monday standup"]["captured_at"], None)
+        check("and its route is what the file proves, nothing more",
+              by_title["Monday standup"]["via"], "inbox")
+
+        (root / "timed.md").write_text(
+            "---\ntitle: Timed call\ndate: 2026-08-05\n"
+            "captured_at: 2026-08-05T16:36:12+05:30\n"
+            "ended_at: 2026-08-05T17:11:04+05:30\nvia: wispr\n---\n\nAlex: I'll send it.\n",
+            encoding="utf-8")
+        (root / "2026-08-06-capture-20260806-091503-123456.md").write_text(
+            "---\ntitle: \"Capture · book the banner\"\ndate: 2026-08-06\n"
+            "kind: capture\nid: capture-20260806-091503-123456\n---\n\nbook the banner\n",
+            encoding="utf-8")
+        again = {r["title"]: r for r in inbox.scan(root)[0]}
+        check("frontmatter gives the instant",
+              again["Timed call"]["captured_at"], "2026-08-05T16:36:12+05:30")
+        check("and the span", again["Timed call"]["ended_at"],
+              "2026-08-05T17:11:04+05:30")
+        check("and the route", again["Timed call"]["via"], "wispr")
+        # The older captures have no `captured_at:` and never will. Their id is
+        # the only record of when they happened, and it is exact.
+        stamp = again["Capture · book the banner"]["captured_at"]
+        check("a capture with no field recovers its time from its id",
+              (stamp or "")[:19], "2026-08-06T09:15:03")
+        check("and claims no device, because its id does not prove one",
+              again["Capture · book the banner"]["via"], "capture")
+
+        stored = db.connect(":memory:")
+        episodes.ingest_inbox(stored, root)
+        row = stored.execute(
+            "SELECT captured_at, ended_at, via, started_at FROM episodes "
+            "WHERE title = 'Timed call'").fetchone()
+        check("it reaches the episode", row["captured_at"],
+              "2026-08-05T16:36:12+05:30")
+        check("with its end", row["ended_at"], "2026-08-05T17:11:04+05:30")
+        check("and its route", row["via"], "wispr")
+        # `started_at` stays a calendar date: relative due dates resolve against
+        # it, so widening it would change how "by Friday" is read.
+        check("the date column is untouched", row["started_at"], "2026-08-05")
+
+        print("\n  provenance is refreshed even when the note's body did not change:")
+        # The trap: `upsert_episode` only rewrites on a changed content hash, so a
+        # note that has *gained* a captured_at while its body stayed identical
+        # would silently keep nothing — which is how this data went missing.
+        (root / "timed.md").write_text(
+            "---\ntitle: Timed call\ndate: 2026-08-05\n"
+            "captured_at: 2026-08-05T18:00:00+05:30\nvia: board\n---\n"
+            "\nAlex: I'll send it.\n", encoding="utf-8")
+        episodes.ingest_inbox(stored, root)
+        row = stored.execute(
+            "SELECT captured_at, via FROM episodes WHERE title = 'Timed call'").fetchone()
+        check("the new time was picked up", row["captured_at"],
+              "2026-08-05T18:00:00+05:30")
+        check("and the new route", row["via"], "board")
+        stored.close()
+        (root / "timed.md").unlink()
+        (root / "2026-08-06-capture-20260806-091503-123456.md").unlink()
+
         print("\nrun 1 (cold):")
         first = episodes.ingest_inbox(conn, root)
         after_first = counts(conn)

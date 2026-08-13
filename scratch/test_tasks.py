@@ -30,7 +30,7 @@ for _k in ("PKM_PROVIDER", "PKM_MODEL", "PKM_API_KEY", "PKM_BASE_URL"):
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scratch"))
 
-from pkm import config, db, extract, notes, server, sync  # noqa: E402
+from pkm import config, db, dedup, extract, notes, server, sync  # noqa: E402
 
 config.ENV_FILE = TMP / ".env"
 config.reload()
@@ -234,6 +234,52 @@ def main() -> None:
         status, r3 = request("POST", f"/api/notes/{note_id}/reextract")
         check("reported as no longer found", r3["unmatched"], 1)
         check("but still on the board", len(request("GET", "/api/tasks")[1]["tasks"]), 4)
+
+        print("\n§25 — a REWRITTEN transcript must not duplicate the note:")
+        # The failure this pins, measured on episode 40 of the real board: Wispr's
+        # refine pass rewrites the transcript when you press summarize, so the
+        # quote a commitment was matched by changes — "right, including the
+        # positioning document, uh, the headlines" becomes "right? Including the
+        # positioning document, the headlines". Identity was EXACT quote equality,
+        # so one note extracted twice produced two parallel sets of cards. 15 of
+        # them, on one note.
+        # Not named `original`: `main` closes over a variable of that name for the
+        # reextract stub, and rebinding it here would have the stub call a dict.
+        beacon_row = by_task(request("GET", "/api/tasks")[1]["tasks"], "beacon")
+        rewritten = beacon_row["quote"].replace(",", "").replace("I'll", "I will")
+        check("the rewrite really is a different string",
+              rewritten == beacon_row["quote"], False)
+        check("but it still reads as the same evidence",
+              sync._same_evidence(beacon_row["quote"], rewritten), True)
+        check("and two unrelated lines do not",
+              sync._same_evidence("I'll send Maya the deck tomorrow",
+                                  "Book the trade show banner next week"), False)
+
+        print("\n  the merge claims the BEST-matching quote, not the first one:")
+        # A rewritten transcript can leave two rows plausibly close to one line,
+        # and taking whichever came first out of a dict is a coin flip.
+        scores = sorted(
+            sync.evidence_score(beacon_row["quote"], t["quote"])
+            for t in request("GET", "/api/tasks")[1]["tasks"] if t["quote"])
+        check("its own quote scores highest", scores[-1], 1.0)
+        check("and the threshold sits above every unrelated pair",
+              scores[-2] < sync.QUOTE_MATCH, True)
+
+        print("\n  and the owner filter no longer hides a match inside one note:")
+        # One note's two passes spelled the same person `Raul` and
+        # `Rahul Balakavi`, which made an exact-owner filter skip a pair scoring
+        # 0.70 on task text — over the threshold, never compared.
+        left = {"task": "Share the slides and contacts for the Boston conference",
+                "task_norm": dedup.normalise_text(
+                    "Share the slides and contacts for the Boston conference"),
+                "owner_norm": "raul"}
+        right = [{"id": 1, "task_norm": dedup.normalise_text(
+                    "Share Boston conference slides and the contacts"),
+                  "owner_norm": "rahul balakavi"}]
+        match, score = dedup.find_match(left, right)
+        check("compared regardless of how the owner was spelled",
+              match is not None, True)
+        check("on a real score", score >= config.DEDUP_THRESHOLD, True)
 
         print("\nDELETE /api/tasks/{id}:")
         victim = by_task(request("GET", "/api/tasks")[1]["tasks"], "banner")

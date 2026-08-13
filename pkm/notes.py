@@ -91,6 +91,11 @@ def save_note(
         "---",
         f'title: "{_frontmatter_value(title)}"',
         f"date: {parsed_date}",
+        # §24. `via` is certain here; the capture time is not. What we know is
+        # when it was *saved*, and for a note pasted about a meeting last Tuesday
+        # that is not when it was said — so the date the person gave us stands
+        # alone rather than being dressed up with this afternoon's clock.
+        "via: board",
     ]
     if people:
         lines.append("participants: [" + ", ".join(_frontmatter_value(p) for p in people) + "]")
@@ -117,6 +122,38 @@ def save_upload(filename: str, content: str, inbox_path: Path | None = None) -> 
     return path
 
 
+def _mark_from_board(conn: sqlite3.Connection, paths: set[str]) -> int:
+    """Record that these notes came in through the board (§24).
+
+    `save_note` writes `via: board` into its own frontmatter, but an **upload**
+    cannot: it is stored byte for byte because the verbatim-quote check runs
+    against those bytes, so there is nothing to write a route into. This is where
+    that gets recorded instead — the caller knows which files it just handled, and
+    a file's own contents never could.
+
+    Only routes that were *inferred* are replaced. A note that declares one keeps
+    it: a Wispr export someone re-uploaded by hand still came from Wispr.
+    """
+    if not paths:
+        return 0
+    marks = ",".join("?" * len(paths))
+    rows = conn.execute(
+        f"""SELECT DISTINCT ee.episode_id AS id
+              FROM events ev
+              JOIN episode_events ee ON ee.event_id = ev.id
+              JOIN episodes e ON e.id = ee.episode_id
+             WHERE ev.raw_path IN ({marks})
+               AND (e.via IS NULL OR e.via = 'inbox')""",
+        tuple(sorted(paths)),
+    ).fetchall()
+    if not rows:
+        return 0
+    with db.transaction(conn):
+        for row in rows:
+            db.set_provenance(conn, int(row["id"]), via="board")
+    return len(rows)
+
+
 def ingest_paths(
     conn: sqlite3.Connection,
     paths: list[Path],
@@ -132,6 +169,7 @@ def ingest_paths(
     ingested = episodes.ingest_inbox(conn, inbox_path)
 
     wanted = {str(Path(p).resolve()) for p in paths}
+    _mark_from_board(conn, wanted)
     targets = [
         row
         for row in db.episodes_needing_extraction(conn)
@@ -362,7 +400,7 @@ def delete_note(conn: sqlite3.Connection, episode_id: int) -> dict:
     and leaving it in the inbox would just re-ingest on the next sync.
     """
     row = conn.execute(
-        "SELECT id, title FROM episodes WHERE id = ?", (episode_id,)
+        "SELECT id, title, external_id FROM episodes WHERE id = ?", (episode_id,)
     ).fetchone()
     if row is None:
         raise NoteError("no such note")
@@ -374,6 +412,10 @@ def delete_note(conn: sqlite3.Connection, episode_id: int) -> dict:
     ]
 
     with db.transaction(conn):
+        # §27. Recorded BEFORE the row goes, because the id is what stops the next
+        # tick re-exporting the note and undoing this. Moving the file to the trash
+        # is not enough for anything Ruger did not author.
+        db.ignore_note(conn, row["external_id"])
         db.clear_commitments_for_episode(conn, episode_id)
         conn.execute("DELETE FROM extraction_drops WHERE episode_id = ?", (episode_id,))
         # episode_events and events cascade from the episode row.
@@ -396,4 +438,5 @@ def delete_note(conn: sqlite3.Connection, episode_id: int) -> dict:
         except OSError as exc:
             moved.append(f"could not move {path.name}: {exc}")
 
-    return {"deleted": row["title"], "moved_to_trash": moved}
+    return {"deleted": row["title"], "moved_to_trash": moved,
+            "ignored": row["external_id"]}

@@ -22,6 +22,13 @@ def ingest_inbox(conn: sqlite3.Connection, inbox_path: Path | None = None) -> di
     """
     records, problems = inbox.scan(inbox_path)
 
+    # §27. Notes a person deleted stay deleted. Anything with an upstream — a
+    # Wispr recording above all — is re-exported into the inbox on the next tick,
+    # so without this the delete undoes itself within five minutes.
+    ignored = db.ignored_notes(conn)
+    kept = [r for r in records if r["external_id"] not in ignored]
+    skipped = [r["external_id"] for r in records if r["external_id"] in ignored]
+
     stats = {
         "files": len(records),
         "events_new": 0,
@@ -30,10 +37,13 @@ def ingest_inbox(conn: sqlite3.Connection, inbox_path: Path | None = None) -> di
         "episodes_changed": 0,
         "problems": problems,
         "episode_ids": [],
+        # Reported, not swallowed: a file that is in the inbox and deliberately
+        # not on the board is exactly the state that looks like a bug later.
+        "ignored": skipped,
     }
 
     with db.transaction(conn):
-        for record in records:
+        for record in kept:
             existing = conn.execute(
                 "SELECT id FROM events WHERE source = ? AND external_id = ?",
                 (record["source"], record["external_id"]),
@@ -69,7 +79,11 @@ def _episode_for_meeting(
             "meeting" if record["source"] == "meeting" else record["source"]),
         "title": record["title"],
         "started_at": record["occurred_at"],
-        "ended_at": None,
+        # §24. `started_at` stays a calendar date because relative due dates
+        # resolve against it; the clock time rides alongside it.
+        "captured_at": record.get("captured_at"),
+        "ended_at": record.get("ended_at"),
+        "via": record.get("via"),
         "participants": record.get("participants") or [],
         # The transcript extraction reads, and the text the verbatim-quote check
         # validates against, are the same bytes on purpose.

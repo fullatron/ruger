@@ -447,7 +447,10 @@ final class CaptureViewController: NSViewController {
         // Cleared and dismissed straight away: `pkm capture --notify` reports when
         // it lands, and holding the box open for three seconds would undo the point.
         clear()
-        runPKM(["capture", "--notify"], input: text)
+        // `--via menubar` (§24): the menu bar and Telegram share every other
+        // line of the capture path, so this flag is the only thing that lets a
+        // card say which box the words were typed into.
+        runPKM(["capture", "--notify", "--via", "menubar"], input: text)
         onCaptured?()
     }
 }

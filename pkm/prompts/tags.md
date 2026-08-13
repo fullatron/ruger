@@ -42,6 +42,41 @@ everything twice.
 | `ops` | access, accounts, scheduling, sending files, admin, anything unblocking |
 | `positioning` | ICP, messaging, pricing, strategy, how the thing is presented |
 
+## project
+
+Which **workstream** a task belongs to, so a board grouped by this reads as a
+handful of blocks instead of forty rows. This is the axis that answers "these are
+all the same piece of work" without merging tasks that are not the same task.
+
+Unlike the three axes around it, **this list is a picture of what you happen to be
+doing right now**, and it is meant to be edited. Add a project when one starts;
+leave a finished one in place while its tasks are still on the board. The starter
+list below was read off the board on 2026-08-12 — change it to match how you
+actually think about the work.
+
+Three rules that keep it useful:
+
+- **A project spans meetings.** If a name only ever applies to tasks from one
+  note, the note title already told you that and the tag adds nothing.
+- **The meeting title is not the answer.** A stand-up called "Creator Content
+  Distribution Platform" covers LinkedIn profiles, campaign tooling and a
+  conference — measured on the first backfill, nearly every task from that note
+  took the note's own name. Read the task.
+- **`null` is right more often here than on the other axes.** An errand belongs to
+  no project. Do not stretch a name to cover a task that merely touches it.
+
+| value | for |
+|---|---|
+| `linkedin` | profiles, banners, posts, per-person LinkedIn optimization |
+| `creator-platform` | the Creator Content Distribution launch: site, positioning, videos |
+| `ampup-insights` | the AmpUp Insights product: details, headlines, stakeholders |
+| `content` | blogs, Reddit, YouTube, the content pipeline and its distribution |
+| `pricing` | pricing comparison, case studies, competitor positioning |
+| `campaigns` | campaign setup, HubSpot tracking, prospecting, A/B rigour |
+| `vertical-sites` | WealthAmp, aviation, home services: site copy and messaging |
+| `trial-onboarding` | the product's free trial and first-run experience, how-to material |
+| `handover` | Deepika's transition, access, KT docs |
+
 ## priority
 
 Only when the source actually says so. **Do not infer urgency from tone** — a

@@ -31,8 +31,14 @@ notes, or every promise you made is filed as one made to you.
 .venv/bin/python -m pkm doctor            # provider, model, key, inbox, db
 .venv/bin/python -m pkm                   # sync the inbox, then serve the board
 .venv/bin/python -m pkm sync --table      # extract and print a table, no UI
-.venv/bin/python -m pkm tag               # tag existing tasks: area, type, priority
+.venv/bin/python -m pkm tag               # tag existing tasks: area, type, priority, project
 .venv/bin/python -m pkm tag --counts      # how the open board breaks down
+.venv/bin/python -m pkm tag --retag       # re-decide every task (a new axis, §26)
+.venv/bin/python -m pkm dedupe --notes    # duplicates inside one note (§25 repair)
+.venv/bin/python -m pkm depends --setup   # add the Dependency column, then file into it
+.venv/bin/python -m pkm depends --dry-run # whose promises would move out of your column
+.venv/bin/python -m pkm provenance --dry-run  # backfill when/where each note was captured
+.venv/bin/python -m pkm provenance --tidy     # ... and drop Source options a rename emptied
 .venv/bin/python -m pkm table --area work --open   # one slice of the board
 .venv/bin/python -m pkm drops             # what the quote check threw away
 .venv/bin/python -m pkm models gemma      # what the endpoint serves (openai path)
@@ -104,7 +110,7 @@ bar a candidate has to clear and the order to check it in.
 
 ## Tests
 
-No framework — scripts that print PASS/FAIL and exit non-zero. 1,187 assertions.
+No framework — scripts that print PASS/FAIL and exit non-zero. 1,401 assertions.
 
 `scratch/stress.py` is the other kind: hostile input, twelve concurrent writers,
 injected failures, and — with `STRESS_LIVE=1` — a real model and a real Notion.
@@ -113,17 +119,17 @@ Notion page it opens so a `finally` can archive them, and verifies the cleanup
 instead of assuming it. It found the two bugs below.
 
 ```bash
-.venv/bin/python scratch/test_ingest.py             # step 1: idempotent ingest      (24)
-.venv/bin/python scratch/test_extraction.py         # step 2: quote check + dedup     (58)
-.venv/bin/python scratch/test_providers.py          # JSON salvage + shape check      (38)
+.venv/bin/python scratch/test_ingest.py             # step 1: idempotent ingest      (37)
+.venv/bin/python scratch/test_extraction.py         # step 2: quote check + dedup     (68)
+.venv/bin/python scratch/test_providers.py          # JSON salvage + shape check      (41)
 .venv/bin/python scratch/test_ui.py                 # ingest, sources, design rules   (63)
-.venv/bin/python scratch/test_tasks.py              # read-only board, merge-refresh  (81)
-.venv/bin/python scratch/test_notion.py             # push/pull/archive vs a fake    (228)
-.venv/bin/python scratch/test_wispr.py              # Wispr import, end to end        (84)
-.venv/bin/python scratch/test_telegram.py           # phone capture, offset as ACK    (63)
-.venv/bin/python scratch/test_tags.py               # vocabulary, backfill, fitting   (96)
+.venv/bin/python scratch/test_tasks.py              # read-only board, merge-refresh  (97)
+.venv/bin/python scratch/test_notion.py             # push/pull/archive/depends/§24  (371)
+.venv/bin/python scratch/test_wispr.py              # Wispr import, end to end        (111)
+.venv/bin/python scratch/test_telegram.py           # phone capture, offset as ACK    (66)
+.venv/bin/python scratch/test_tags.py               # vocabulary, backfill, fitting   (111)
 .venv/bin/python scratch/test_capture_handoff.py    # capture layer -> inbox          (26)
-.venv/bin/python scratch/test_status.py             # counts, done clock, liveness    (94)
+.venv/bin/python scratch/test_status.py             # counts, done clock, liveness    (112)
 .venv/bin/python scratch/test_capture.py            # capture -> tasks -> Notion      (50)
 .venv/bin/python scratch/test_instruct.py           # dedup, instructions, subtasks   (73)
 .venv/bin/python scratch/test_languages.py          # fifteen languages, end to end  (149)
@@ -157,7 +163,8 @@ pkm/providers/          the only code that knows which model answers
 pkm/prompts/            the extraction prompt, editable without touching code
 pkm/notes.py            UI ingest, source detail, manual task creation
 pkm/settings.py         reads/writes the provider settings in .env
-pkm/tags.py             the closed tag vocabulary; the only gate a tag passes (§21)
+pkm/tags.py             the closed tag vocabulary; the only gate a tag passes (§21, §26)
+pkm/provenance.py       when a note was captured and the route in. Closed vocab (§24)
 pkm/tagger.py           `pkm tag` — tag rows that already exist. Fenced, batched
 pkm/dedup.py            Jaccard over stopworded tokens (D4)
 pkm/similar.py          the LLM tie-break for paraphrased duplicates (D17)
@@ -167,7 +174,8 @@ pkm/server.py           stdlib http.server; board, notes and settings endpoints
 pkm/board.html          the whole UI. No React, no bundler, no build step
 pkm/status.py           board counts + timer liveness. Three renderings, one snapshot
 pkm/capture.py          a dictated line -> inbox -> tasks -> Notion (§10)
-                        the archive sweep lives in connectors/notion.py (§18)
+                        the archive sweep lives in connectors/notion.py (§18),
+                        and so does the Dependency sweep (§23)
 menubar/RugerBar.swift  the menu bar app. Shells into pkm; owns no rules
 pkm/prompts/extract_capture.md   captures get their own prompt. D14
 pkm/prompts/tags.md              the tag vocabulary. Edit this, not the code (§21)
@@ -515,9 +523,12 @@ launchctl print     gui/$(id -u)/ai.ruger.wispr | grep -E "runs|last exit"
   `~/Library/Application Support/Wispr Flow` are both outside the protected set,
   so no Full Disk Access grant is needed anywhere. Verified: the agent reads
   Wispr's database with no permission prompt.
-- **Stage 5 archives, and is ungated like the pull.** What makes a card old
-  enough is the calendar, not whether a meeting happened, so gating it behind
-  "something changed" would mean nothing is ever filed on a quiet week.
+- **Stage 5 files dependencies (§23), stage 6 archives (§18), and both are
+  ungated like the pull.** What makes a card old enough is the calendar, not
+  whether a meeting happened, so gating archiving behind "something changed" would
+  mean nothing is ever filed on a quiet week. Stage 5 exists for the cards push
+  did not file at creation — a row whose owner you corrected here, a create that
+  failed — and costs one indexed read when there are none.
 - **The tick skips the PUSH when nothing changed, and always pulls.** They used
   to share a gate, so an idle tick refreshed nothing — stale exactly when you are
   working in Notion and not recording meetings. Pull is a single read-only query;
@@ -818,6 +829,106 @@ the log, the push and the §11 router all come along unchanged.
   installs `ai.ruger.telegram` only once a token and an allowlist both exist —
   a KeepAlive agent with no bot is a log full of one line every 30 seconds.
 
+## One note, extracted twice (§25)
+
+The reported symptom was "a bunch of content cards are duplicates". Almost none of
+it was paraphrase: **episode 40 held 29 cards where ~15 belonged**, because Wispr
+rewrote the transcript on summarise, the note re-extracted, and `merge_outcome`
+could not recognise its own rows. Three causes, all measured on the real board.
+
+- **`evidence_score`, not equality.** `_same_evidence` used
+  `_loosen(a) == _loosen(b)`, and a refine pass rewrites the very words it compares
+  ("right, including … uh, the headlines" → "right? Including … the headlines").
+  **`QUOTE_MATCH = 0.6` is measured:** true duplicate pairs inside one note scored
+  0.67, 0.73, 0.78, 0.83, 0.89; the highest score between two genuinely different
+  tasks was 0.31. Re-measure before touching it.
+- **The best-scoring quote wins, not the first over the line.** `next(...)` over a
+  dict is a coin flip when a rewritten transcript leaves two rows close to one line.
+- **No owner filter inside one note.** Two passes on one note spelled the same
+  person `Raul` and `Rahul Balakavi`, `Himanshu` and `Himanshu Rathod`, hiding a
+  pair that scored 0.70 on task text. Do NOT "fix" this by fuzzy-matching names:
+  `Rahul Goel` and `Rahul Balakavi` are different people who share a first name.
+- **The judge sees this note's rows now.** It was denied them (`elsewhere` filtered
+  the episode out), so after both lexical steps missed there was no semantic
+  backstop at all — which is why a second pass inserted a parallel card. Given
+  those rows it recognised 6 of 8. One call covers this note's unclaimed rows *and*
+  open promises elsewhere; **where the winner came from decides the action** —
+  same note means the card is being re-extracted and gets updated, elsewhere means
+  a mention.
+- **`similar.rank` ranks candidates by overlap, not by id.** `MAX_CANDIDATES` is 12
+  and the shortlist was sorted newest-first, so on a board with 25 open tasks the
+  13 oldest were never shown to the judge. The oldest task is exactly the one you
+  restate in a stand-up three weeks later.
+- **`_order` keeps the finished row.** With `--notes` the sweep considers done rows,
+  and keeping the open twin as survivor would put work you have already done back
+  on the board.
+- **`pkm dedupe --notes` is the repair** (pairs inside one note, finished included),
+  and **`--only keep:drop`** merges just the pairs a person approved. A duplicate is
+  cheap to see and expensive to merge wrongly, so the whole sweep is never the
+  default action. A pair whose two rows have different owners is called out in the
+  report: folding somebody else's promise into yours would hide a dependency (§23).
+
+## Projects (§26)
+
+A fourth tag axis, for tasks that are genuinely different but belong to one piece
+of work — which is what §25's report was actually about half the time.
+
+- **The vocabulary is meant to be edited**, unlike `area`/`type`/`priority`. Those
+  describe the kind of work and never change; a project list is a picture of this
+  month. Starter list read off the real board.
+- **`_FALLBACK["project"]` is empty, and that is the safety property.** No built-in
+  list of somebody's projects can be right, so a missing `## project` section turns
+  the axis OFF rather than tagging every card wrongly. `tags.for_prompt` skips an
+  axis with no values, so the model is never shown "`project`:  | `null`" and
+  invited to invent one.
+- **The Notion property is declared with `{"select": {}}` — no options.** A select
+  creates a missing option on first write, so adding a project to the file needs no
+  code change. The opposite trade from the other three axes, whose colours are
+  pinned because their values never move.
+- **`pkm tag --retag` exists for this.** Every row already carried `tagged_at`, so
+  the ordinary backfill would report "every task already has tags decided" and
+  leave a new axis empty on the whole board. `--axis project` writes only that
+  column, because a blanket re-tag would re-decide `area` and `type` on every row
+  including the ones a person set by hand.
+- **`EDITABLE_FIELDS` spreads `tags.AXES`, and that is a fix.** Adding `project`
+  everywhere EXCEPT that tuple made `update_commitment` drop every value while
+  still stamping `tagged_at` — so the backfill reported "35 tagged", pushed 35
+  empty selects to Notion, and marked every row decided so it would never be asked
+  again. Three layers of silence over one missing string. `test_tags.py` now
+  asserts every axis is writable.
+- **The meeting title is NOT the project, and the model will assume it is.**
+  Measured on the first backfill: nearly every task from one stand-up took that
+  stand-up's name, including the card the whole duplicate report was about. The
+  title is on the line for `area` (§21) and is a trap for `project`; both prompts
+  now say so and carry worked rows that prove it.
+- **`onboarding` was removed as a value.** It collected content-pipeline tasks from
+  a note titled *GTM Onboarding and Content Strategy*, because a person's own
+  onboarding and a product's trial onboarding are not the same thing. It is
+  `trial-onboarding`.
+- **The chip is muted.** §21's paint-chart rule: `area` and `P0` get colour,
+  everything else does not.
+
+## A deleted note stays deleted (§27)
+
+`notes.delete_note` moves the file to `~/.pkm/trash` and drops the rows. That is
+enough for a note somebody dropped in the inbox by hand, and **not** enough for
+anything with an upstream.
+
+- **Wispr still holds the recording, and `flow.sqlite` is read-only here.** So the
+  next export rewrites the file, the next ingest recreates the episode, and the
+  delete undoes itself within five minutes. `db.ignored_notes` is the answer: the
+  note's id, in `connector_state`, checked by BOTH `episodes.ingest_inbox` (no
+  episode) and `wispr.export` (no file, and a stale one is removed).
+- **In `connector_state`, not a column**, because the episode row it refers to is
+  gone. It is a fact about a note that no longer exists here.
+- **Both layers report what they left out** on every run. A file deliberately
+  absent from the board is exactly what looks like a bug in a month.
+- **`db.unignore_note` is the way back.** A delete you regret is normal, and the
+  file is still in the trash.
+- The music recording that prompted this produced **zero** commitments: the capture
+  prompt read 61 seconds of song lyrics and found no promises. Do not add music
+  detection — that is the outcome that matters.
+
 ## Duplicates and instructions
 
 §11 in the PRD. `pkm/similar.py` and `pkm/instruct.py`.
@@ -945,6 +1056,132 @@ A parked bucket: real work, no urgency. A Status option in Notion called
   columns by. What still cannot be done is moving an option between *groups*, so
   Archive remains stranded in To-do. `ensure_deferred_option` reads the database
   back and reports the position it actually got.
+
+## Provenance — when, and from where (§24)
+
+`pkm/provenance.py`. A card used to say "Met on 11 Aug · Extracted", which cannot
+answer "what was this conversation". The call ran 00:19–00:27 and came from Wispr
+Flow; both facts existed at write time and were discarded. An episode now carries
+`captured_at`, `ended_at` (a column that existed and was NULL on every row) and
+`via`.
+
+- **`started_at` stays a calendar date.** Relative due dates resolve against it,
+  so the clock time is a second column rather than a widening of that one.
+- **Never promote a bare date to a time.** `provenance.parse` refuses a
+  ten-character value, so a note with no capture time shows its date. A card
+  reading 00:00 would state something nobody established.
+- **`via` is a closed vocabulary** — same contract as `tags.normalise`: canonical
+  or None, never the nearest option.
+- **A label names the thing you would go and open.** The first cut used the
+  internal words — `Capture`, `Extracted`, `Board` — and failed the only test that
+  matters: reading one on a card did not tell you where to look. So every capture
+  route says *capture* and says which box:
+
+  | code | on the card | trace it back to |
+  |---|---|---|
+  | `wispr` | Wispr Flow call | the Wispr Flow app, which still has the audio |
+  | `telegram` | Telegram capture | the chat with the bot |
+  | `menubar` | Menu bar capture | the menu bar dialog, or a Shortcuts hotkey |
+  | `cli` | Terminal capture | `pkm capture` in a shell |
+  | `board` | Pasted in the board | the board's Sources tab |
+  | `capture` | Capture (route unknown) | nothing: see below |
+  | `inbox` | Dropped into the inbox | a file in `~/.pkm/inbox` |
+  | `hand` | Added by hand | nothing — no note was ever written |
+
+- **A label change is a migration, not a string edit.** The label IS the value
+  stored in Notion's Source column, so renaming one means re-running
+  `pkm provenance` to move every card, and `--tidy` to delete the option left
+  behind empty. `provenance._LABELS` is derived from `VIA` rather than typed out,
+  so a card written under an old name still parses.
+- **`capture` is the honest historical value, and it is named for what it cannot
+  tell you.** The 34 older captures prove they were captures and not which
+  device: the menu bar and Telegram share `capture.run`, and Telegram had already
+  run by then. `provenance.infer` only returns what an id proves. Their *time* is
+  exact, from the filename stamp (`provenance.stamp_from_id`).
+- **"Extracted" is not an alias for anything.** It was the old Source value for a
+  Wispr call and a phone capture alike, so reading it as either would invent the
+  answer. It returns None and `infer` decides from the id.
+- **`drop_source_options` measures emptiness by reading every page.** Deleting a
+  select option deletes the value on every card inside it (§18) and is the one
+  operation here that writing again cannot undo. An option that still holds a card
+  is reported and left alone — which is what saved the one page a human made in
+  Notion by hand.
+- **An upload cannot carry a route, so `notes._mark_from_board` records it after
+  ingest.** `save_upload` stores the file byte for byte because the quote check
+  runs against those bytes. It only replaces an *inferred* route, so a Wispr
+  export someone re-uploaded still reads as a Wispr call.
+- **Each writer names its own route, because only it can.** Telegram passes
+  `via="telegram"`, `RugerBar.swift` and `ruger-capture.sh` pass `--via menubar`,
+  `notes.save_note` writes `via: board`, `pkm capture` defaults to `cli`. Add a
+  new entry point and it must pass one, or its cards read as `Capture`.
+- **`wispr.backfill_notes` edits the inbox FILE, never the episode row.** D2: the
+  note stays the artifact the database derives from. `_with_frontmatter` leaves
+  the body byte for byte, which is what keeps the stored quotes valid and the
+  content hash unchanged — so nothing re-extracts and no card is rebuilt.
+- **`upsert_episode` writes provenance outside the `if changed` block.** It gates
+  on a changed content hash, so a note whose body is identical but which has
+  *gained* a `captured_at` would silently keep nothing. That gate is how this data
+  stayed missing.
+- **`db.set_provenance` only writes fields it was given.** Same bug class as
+  `update_commitment` clearing a due date on every unrelated patch.
+- **The backfill is `notion.send_provenance`, a PATCH of `Met on` and `Source`
+  only.** Not `push --resend`, which rewrites every content property and reverts a
+  card renamed in Notion (§12). The page body's provenance line is written at
+  creation only: appending a second line to 120 pages would leave every card
+  carrying two that disagree.
+- **The board renders none of this itself.** `db.all_tasks` adds `captured` and
+  `via_label` so `board.html` prints strings — a second copy of the vocabulary or
+  the date formatting in JavaScript would disagree with Python by the next edit.
+
+## Dependency (§23)
+
+Somebody else's promise, filed out of the column you read every morning. A Status
+option called **Dependency**, between Someday and your own work, and Ruger fills
+it — that is the difference from §22. `notion.file_dependencies`, `pkm depends`,
+stage 5 of the tick.
+
+Measured on this board 2026-08-12: 42 open tasks were the owner's, 15 were
+somebody else's, all in one Notion column.
+
+- **`direction = 'theirs'` is the whole signal, decided once by extraction.** No
+  model re-decides it, so filing costs no call and cannot disagree with the owner
+  chip on the same card. A `dependency` value in the §21 vocabulary was the
+  alternative and it is worse: the axes hold one value each, so it would evict
+  `ops` or `content` to say something the row already knew.
+- **Push files at creation; the sweep is for the rest.** A card that has to be
+  moved afterwards has already been in the way once. `file_dependencies` catches
+  the cards that predate the column, a row whose owner you corrected locally, and
+  a create whose call failed.
+- **One rule, two callers.** `notion.files_as_dependency` (a row that does not
+  exist in Notion yet) and `db.commitments_to_file_as_dependency` (everything that
+  does) must agree, or a card lands in a different column depending on which path
+  reached it first.
+- **Nothing of yours is ever put there**, and it is enforced the same way Someday
+  is: Dependency aliases to `todo`, so `status_payload` excludes it from the alias
+  fallback. Without that, a board whose first todo-ish option happened to be
+  Dependency would file your own work as somebody else's. `test_notion.py` pins
+  the four hostile shapes.
+- **"Blocked" is deliberately NOT one of `DEPENDENCY_NAMES`.** Your own task can
+  be blocked on a decision or a build; reading that column as "not mine" would
+  file your work away and do it quietly.
+- **`dependency_at` records that the card WAS filed, not that it still sits
+  there.** This is the difference from `deferred_at` and the whole reason the tick
+  is safe. Nothing clears it, so dragging a card back into Not started is final —
+  you have taken the job on. Clear it and the next tick re-files the card five
+  minutes later, which is the bug `clear_archived` exists to prevent for the
+  archive. `pkm unlink` is the one exception: the card the stamp is about has been
+  forgotten, so the stamp goes with it and a rebuilt board files afresh.
+- **`pull` stamps a card you filed by hand, once, and has no "taken back out"
+  branch.** One direction only, because the stamp is not membership — so it fires
+  once per card and cannot log the same drag on every tick forever.
+- **A filed dependency is out of the to-do count, and still in the overdue
+  count.** The first is the feature (§22's reasoning). The second is not an
+  inconsistency: Someday has no deadline by construction, while a dependency
+  carries a date somebody actually gave you, and an overdue one is the most
+  actionable line on the board — it is what you chase at the stand-up.
+- **No chip on the local card.** The green owner chip already says whose it is
+  (D3), and §21's rule applies: four more coloured chips per row turns a calm list
+  into a paint chart.
 
 ## The archive (§18)
 

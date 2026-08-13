@@ -26,5 +26,7 @@ case "$(printf '%s' "$TEXT" | tr -d '[:space:]')" in
 esac
 
 cd "$REPO" || exit 1
-printf '%s' "$TEXT" | "$PY" -m pkm capture --notify >/dev/null 2>&1 &
+# --via menubar (section 24): this dialog is the menu bar route, whether it was
+# opened from the SwiftBar menu or from a Shortcuts hotkey.
+printf '%s' "$TEXT" | "$PY" -m pkm capture --notify --via menubar >/dev/null 2>&1 &
 exit 0

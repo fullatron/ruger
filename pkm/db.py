@@ -9,7 +9,9 @@ from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-from . import config
+# `provenance` and `tags` import nothing from this package, so unlike `dedup`
+# below they need no lazy import to stay acyclic.
+from . import config, provenance, tags
 
 
 def now() -> str:
@@ -61,17 +63,34 @@ _ADDED_COLUMNS = {
         # stamp, exactly like archived_at. Set only by `pull`, from the option's
         # NAME, because it aliases to todo and the status alone cannot tell.
         ("deferred_at", "TEXT"),
+        # §23. Filed under Dependency: somebody else's promise, moved out of the
+        # column you read every morning. A stamp for the same reason as the two
+        # above, and — unlike `deferred_at` — it records that the card WAS filed
+        # rather than that it still sits there. Nothing clears it, because the
+        # sweep runs on a timer and a stamp that cleared on a drag-out would have
+        # the next tick re-file the card five minutes later.
+        ("dependency_at", "TEXT"),
         # §21. No CHECK on any of these: the vocabulary lives in a file a human
         # edits, and a CHECK cannot be widened without rebuilding the table.
         ("area", "TEXT"),
         ("type", "TEXT"),
         ("priority", "TEXT"),
+        # §26. The workstream a task belongs to, so a board can be grouped into a
+        # handful of blocks without merging tasks that are not the same task.
+        ("project", "TEXT"),
         ("tagged_at", "TEXT"),
     ],
     "episodes": [
         # §17: a note whose tasks were never yours. Muting it stops re-extraction
         # bringing them back when Wispr rewrites the transcript on summarise.
         ("muted", "INTEGER NOT NULL DEFAULT 0"),
+        # §24. When the thing actually happened, to the second and with an offset,
+        # and the route it arrived by. `started_at` is a calendar date and stays
+        # one — relative due dates resolve against it — so this is a second
+        # column rather than a widening of that one. `ended_at` was already in
+        # `schema.sql` and NULL on every row; a Wispr call fills it now.
+        ("captured_at", "TEXT"),
+        ("via", "TEXT"),
     ],
 }
 
@@ -81,6 +100,7 @@ _ADDED_COLUMNS = {
 # CREATE INDEX raises "no such column" and takes every later query with it.
 _ADDED_INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_commitments_area ON commitments(area, status)",
+    "CREATE INDEX IF NOT EXISTS idx_commitments_project ON commitments(project, status)",
 )
 
 
@@ -239,8 +259,8 @@ def upsert_episode(conn: sqlite3.Connection, ep: dict, event_ids: list[int]) -> 
         cur = conn.execute(
             """INSERT INTO episodes
                  (source, external_id, kind, title, started_at, ended_at,
-                  participants, transcript, content_hash)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                  participants, transcript, content_hash, captured_at, via)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 ep["source"],
                 ep["external_id"],
@@ -251,6 +271,8 @@ def upsert_episode(conn: sqlite3.Connection, ep: dict, event_ids: list[int]) -> 
                 participants,
                 ep["transcript"],
                 h,
+                ep.get("captured_at"),
+                provenance.normalise(ep.get("via")),
             ),
         )
         episode_id, changed = int(cur.lastrowid), True
@@ -275,12 +297,52 @@ def upsert_episode(conn: sqlite3.Connection, ep: dict, event_ids: list[int]) -> 
                 ),
             )
 
+    # §24. Provenance is written on EVERY ingest, not only when the transcript
+    # changed, and that is deliberate. It is metadata about the note rather than
+    # part of it, so a note whose bytes are identical but which now carries a
+    # `captured_at:` — because the writer learned to emit one — has to pick it up.
+    # Gate it on `changed` like the rest and a re-sync would silently do nothing,
+    # which is exactly how this data went missing in the first place.
+    set_provenance(conn, episode_id, captured_at=ep.get("captured_at"),
+                   via=ep.get("via"), ended_at=ep.get("ended_at"))
+
     for event_id in event_ids:
         conn.execute(
             "INSERT OR IGNORE INTO episode_events (episode_id, event_id) VALUES (?, ?)",
             (episode_id, event_id),
         )
     return episode_id, changed
+
+
+def set_provenance(conn: sqlite3.Connection, episode_id: int, *,
+                   captured_at: str | None = None, via: str | None = None,
+                   ended_at: str | None = None) -> bool:
+    """Record when a note happened and how it arrived (§24).
+
+    Only fields the caller actually has: a note with no capture time must not
+    have one it does have overwritten with NULL on the next pass. Same rule as
+    `update_commitment`, and for the same reason — that bug cleared a due date on
+    every unrelated patch.
+
+    `via` goes through the closed vocabulary, so an unknown route is stored as
+    nothing rather than as a word no card knows how to read.
+    """
+    sets, values = [], []
+    if captured_at:
+        sets.append("captured_at = ?")
+        values.append(str(captured_at))
+    if ended_at:
+        sets.append("ended_at = ?")
+        values.append(str(ended_at))
+    route = provenance.normalise(via)
+    if route:
+        sets.append("via = ?")
+        values.append(route)
+    if not sets:
+        return False
+    values.append(episode_id)
+    cur = conn.execute(f"UPDATE episodes SET {', '.join(sets)} WHERE id = ?", values)
+    return cur.rowcount > 0
 
 
 def episodes_needing_extraction(conn: sqlite3.Connection) -> list[sqlite3.Row]:
@@ -432,8 +494,14 @@ def get_commitment(conn: sqlite3.Connection, commitment_id: int) -> sqlite3.Row 
 
 
 # Fields a person may edit, and how to normalise each one.
+# The tag axes are spread in from `tags.AXES` rather than typed out, and that is a
+# fix, not a tidy-up. Adding `project` (§26) without adding it here made
+# `update_commitment` drop every value on the floor **while still writing
+# `tagged_at`** — so the backfill reported "35 tagged", pushed 35 empty selects to
+# Notion, and marked every row as decided so it would never be asked again. Three
+# layers of silence over one missing string. A new axis cannot miss this list now.
 EDITABLE_FIELDS = ("task", "direction", "owner", "due_date", "quote", "speaker",
-                   "area", "type", "priority")
+                   *tags.AXES)
 
 
 def update_commitment(conn: sqlite3.Connection, commitment_id: int, fields: dict,
@@ -679,6 +747,54 @@ def clear_deferred(conn: sqlite3.Connection, commitment_id: int) -> None:
     )
 
 
+# --- dependencies (§23) -------------------------------------------------------
+
+
+def commitments_to_file_as_dependency(conn: sqlite3.Connection, *,
+                                      limit: int | None = None) -> list[sqlite3.Row]:
+    """Somebody else's open promise, on the board, not filed away yet (§23).
+
+    The rule in one place, because push uses it at creation and the sweep uses it
+    for everything that was already pushed — and the two disagreeing is how a
+    card ends up in the wrong column depending on which path reached it.
+
+      - `direction = 'theirs'` is the whole signal. It is decided by extraction
+        and stored, so filing costs no model call and cannot drift: a tag a model
+        re-decides every run would be a second, less reliable copy of a fact this
+        row already carries.
+      - `status = 'todo'` only. A card you have started, or finished, is not
+        waiting on anyone, and moving it would be undoing your own work.
+      - `deferred_at IS NULL`, so a card parked in Someday by hand stays there.
+        Two buckets fighting over one card is worse than either.
+      - `dependency_at IS NULL`, so a card dragged back out is never re-filed.
+        This is what stops the timer arguing with you (see `clear_archived` for
+        the same trap solved the other way).
+    """
+    rows = conn.execute(
+        """SELECT c.*, e.title AS meeting, e.started_at AS meeting_date
+             FROM commitments c
+             JOIN episodes e ON e.id = c.episode_id
+            WHERE c.direction = 'theirs'
+              AND c.status = 'todo'
+              AND c.deferred_at IS NULL
+              AND c.dependency_at IS NULL
+              AND c.archived_at IS NULL
+              AND c.external_id IS NOT NULL
+         ORDER BY c.id""",
+    ).fetchall()
+    return rows[:limit] if limit else rows
+
+
+def mark_dependency(conn: sqlite3.Connection, commitment_id: int,
+                    at: str | None = None) -> None:
+    """Record that this card was filed under Dependency. Idempotent, never undone."""
+    conn.execute(
+        """UPDATE commitments SET dependency_at = COALESCE(dependency_at, ?),
+                                  updated_at = ? WHERE id = ?""",
+        (at or now(), now(), commitment_id),
+    )
+
+
 def clear_archived(conn: sqlite3.Connection, commitment_id: int) -> None:
     """You dragged it back out of Archive. Restart the clock.
 
@@ -704,7 +820,12 @@ def commitments_to_push(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     pages that already exist, so an edit made here reaches the board.
     """
     return conn.execute(
-        """SELECT c.*, e.title AS meeting, e.started_at AS meeting_date
+        """SELECT c.*, e.title AS meeting, e.started_at AS meeting_date,
+                  -- §24. What makes a card say when it was said and where it
+                  -- came from. `external_id` is aliased because `c.*` already
+                  -- carries a column of that name (the Notion page id).
+                  e.captured_at, e.ended_at, e.via, e.kind, e.participants,
+                  e.external_id AS episode_external_id
              FROM commitments c
              JOIN episodes e ON e.id = c.episode_id
          ORDER BY e.started_at, c.id"""
@@ -727,10 +848,16 @@ def clear_push_state(conn: sqlite3.Connection) -> int:
 
     Needed when the Notion database is deleted or replaced: the stored page ids
     then point at nothing and every update would 404.
+
+    `dependency_at` goes with them (§23). It records that a *card* was filed
+    under Dependency, so once the card is forgotten the record is about nothing —
+    and leaving it would have the rebuilt board open every one of somebody
+    else's promises straight into the column you were trying to keep clear.
     """
     cur = conn.execute(
         """UPDATE commitments
-              SET external_id = NULL, external_url = NULL, pushed_at = NULL
+              SET external_id = NULL, external_url = NULL, pushed_at = NULL,
+                  dependency_at = NULL
             WHERE external_id IS NOT NULL"""
     )
     return cur.rowcount
@@ -753,6 +880,50 @@ def set_state(conn: sqlite3.Connection, name: str, value: str) -> None:
                                            updated_at = excluded.updated_at""",
         (name, str(value), now()),
     )
+
+
+IGNORED_KEY = "notes.ignored"
+
+
+def ignored_notes(conn: sqlite3.Connection) -> set[str]:
+    """Note ids a person deleted, which must not come back (§27).
+
+    Deleting a note moves its file to the trash, and that is enough for a note
+    somebody dropped in the inbox by hand. It is NOT enough for anything with an
+    upstream: Wispr Flow still holds the recording, so the next tick re-exports the
+    file and the note reappears within five minutes — the delete undoing itself,
+    which is the same class of bug as a sweep re-filing a card you dragged out.
+
+    Kept in `connector_state` rather than as a column, because the episode row it
+    refers to is gone: this is a fact about a note that no longer exists here.
+    """
+    try:
+        stored = json.loads(get_state(conn, IGNORED_KEY, "[]") or "[]")
+    except (ValueError, TypeError):
+        return set()
+    return {str(v) for v in stored if str(v).strip()} if isinstance(stored, list) else set()
+
+
+def ignore_note(conn: sqlite3.Connection, external_id: str) -> bool:
+    """Remember not to re-ingest this note. Returns False if it was already there."""
+    ident = str(external_id or "").strip()
+    if not ident:
+        return False
+    known = ignored_notes(conn)
+    if ident in known:
+        return False
+    set_state(conn, IGNORED_KEY, json.dumps(sorted(known | {ident})))
+    return True
+
+
+def unignore_note(conn: sqlite3.Connection, external_id: str) -> bool:
+    """Let a note back in. The escape hatch for a delete you regret."""
+    ident = str(external_id or "").strip()
+    known = ignored_notes(conn)
+    if ident not in known:
+        return False
+    set_state(conn, IGNORED_KEY, json.dumps(sorted(known - {ident})))
+    return True
 
 
 def record_drop(conn: sqlite3.Connection, episode_id: int, reason: str, payload: dict) -> None:
@@ -805,6 +976,7 @@ SELECT c.id,
        c.priority,
        c.tagged_at,
        c.deferred_at,
+       c.dependency_at,
        c.external_id,
        c.external_url,
        c.pushed_at,
@@ -813,7 +985,15 @@ SELECT c.id,
        e.id          AS episode_id,
        e.title       AS meeting,
        e.started_at  AS meeting_date,
-       e.source      AS source
+       e.source      AS source,
+       -- §24. The board's own answer to "when was this said, and where did it
+       -- come from", which is what the detail panel shows next to the evidence.
+       e.captured_at AS captured_at,
+       e.ended_at    AS captured_end,
+       e.via         AS via,
+       e.kind        AS kind,
+       e.participants AS participants,
+       e.external_id AS episode_external_id
   FROM commitments c
   JOIN episodes e ON e.id = c.episode_id
  ORDER BY c.mention_count DESC,
@@ -913,7 +1093,13 @@ def recent_events(conn: sqlite3.Connection, limit: int = 300) -> list[dict]:
                   c.speaker             AS speaker,
                   c.origin              AS origin,
                   e.title               AS meeting,
-                  e.id                  AS episode_id
+                  e.id                  AS episode_id,
+                  -- §24. So the log names a route in the same words the card
+                  -- does. "Capture" in one place and "Menu bar capture" in the
+                  -- other is one fact wearing two names.
+                  e.via                 AS via,
+                  e.kind                AS kind,
+                  e.external_id         AS episode_external_id
              FROM sync_events s
              LEFT JOIN commitments c ON c.id = s.commitment_id
              LEFT JOIN episodes e    ON e.id = c.episode_id
@@ -921,7 +1107,15 @@ def recent_events(conn: sqlite3.Connection, limit: int = 300) -> list[dict]:
             LIMIT ?""",
         (limit,),
     ).fetchall()
-    return [dict(r) for r in rows]
+    out = []
+    for row in rows:
+        event = dict(row)
+        # Rendered here, like `all_tasks` does it, so the vocabulary has one home.
+        event["via_label"] = provenance.label(event.get("via")) or provenance.label(
+            provenance.infer(event.get("episode_external_id"), event.get("kind"),
+                             event.get("origin")))
+        out.append(event)
+    return out
 
 
 def merge_commitments(conn: sqlite3.Connection, keep_id: int, drop_id: int) -> dict:
@@ -977,12 +1171,18 @@ def board_summary(conn: sqlite3.Connection, today: str | None = None) -> dict:
                   -- point of the bucket is that it stops inflating the number you
                   -- look at to decide what to do next; counting it here would
                   -- undo the feature while appearing to support it.
+                  -- §23: and neither is a dependency, for the same reason. It is
+                  -- somebody else's promise; counting it in "to do" is exactly
+                  -- the noise the Dependency column exists to take out.
                   SUM(status = 'todo'
-                      AND deferred_at IS NULL) AS todo,
+                      AND deferred_at IS NULL
+                      AND dependency_at IS NULL) AS todo,
                   SUM(status = 'doing')       AS doing,
                   SUM(status = 'done')        AS done,
                   SUM(deferred_at IS NOT NULL
                       AND status <> 'done')   AS deferred,
+                  SUM(dependency_at IS NOT NULL
+                      AND status <> 'done')   AS depends,
                   SUM(direction = 'mine')     AS mine,
                   SUM(direction = 'theirs')   AS theirs,
                   SUM(external_id IS NOT NULL) AS pushed,
@@ -990,6 +1190,12 @@ def board_summary(conn: sqlite3.Connection, today: str | None = None) -> dict:
                   -- Parked work cannot be overdue: a date on something you
                   -- explicitly decided to do "whenever" is not a deadline, and
                   -- turning it red every morning is how a bucket gets ignored.
+                  --
+                  -- A dependency CAN be, and that is not an inconsistency (§23).
+                  -- Someday has no deadline by construction; a dependency has a
+                  -- date somebody actually gave you, and an overdue one is the
+                  -- single most actionable line on the board — it is what you
+                  -- chase at the stand-up. So it leaves `todo` and stays here.
                   SUM(due_date IS NOT NULL AND due_date < ?
                       AND status <> 'done'
                       AND deferred_at IS NULL) AS overdue
@@ -1003,7 +1209,7 @@ def board_summary(conn: sqlite3.Connection, today: str | None = None) -> dict:
 
     out = {key: int(row[key] or 0) for key in
            ("total", "todo", "doing", "done", "mine", "theirs", "pushed",
-            "archived", "deferred", "overdue")}
+            "archived", "deferred", "depends", "overdue")}
     out["notes"] = int(episodes_row["notes"] or 0)
     out["last_extracted"] = episodes_row["last_extracted"]
     return out
@@ -1015,6 +1221,17 @@ def all_tasks(conn: sqlite3.Connection) -> list[dict]:
     for row in conn.execute(TASKS_QUERY).fetchall():
         task = dict(row)
         task["mentions"] = json.loads(task["mentions"] or "[]")
+        task["participants"] = json.loads(task["participants"] or "[]")
+        # §24. Rendered here rather than in `board.html`, so the route vocabulary
+        # and the timestamp formatting live in exactly one place. The page would
+        # otherwise need its own copy of both, and a second copy of a vocabulary
+        # is a vocabulary that disagrees with itself by the next edit.
+        task["captured"] = provenance.when(
+            task.get("captured_at"), task.get("captured_end"),
+            task.get("meeting_date"))
+        task["via_label"] = provenance.label(task.get("via")) or provenance.label(
+            provenance.infer(task.get("episode_external_id"), task.get("kind"),
+                             task.get("origin")))
         task["history"] = [
             dict(h)
             for h in conn.execute(

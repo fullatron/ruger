@@ -228,6 +228,21 @@ def main() -> None:
                               "createdAt": "2026-08-05 11:06:36.518 +00:00"}),
           "2026-08-05")
 
+    print("\n§24 — the clock time survives, not just the date:")
+    # `meeting_date` throws the time away by design, and for a while that was the
+    # only thing anyone kept — so a card said "11 Aug" about a call that ran
+    # 00:19 to 00:27 and nothing could say more.
+    started, ended = wispr.meeting_times(
+        {"createdAt": "2026-08-05 11:06:36.518 +00:00", "endedAt": 1785928278670})
+    check("the start comes from createdAt", started[:10], "2026-08-05")
+    check("as an instant with an offset", len(started) > 19, True)
+    check("and the end from endedAt", (ended or "")[:10], "2026-08-05")
+    check("a row with neither gives nothing",
+          wispr.meeting_times({"createdAt": "", "endedAt": None}), (None, None))
+    check("and a stop before the start is refused, not drawn backwards",
+          wispr.meeting_times({"createdAt": "2026-08-05 11:06:36.518 +00:00",
+                               "endedAt": 1})[1], None)
+
     print("\nexport writes one file per meeting:")
     base = build_home()
     stats = wispr.export(wispr_home=base, inbox=inbox)
@@ -246,6 +261,11 @@ def main() -> None:
     check("no My notes section when there are none", "## My notes" in text, False)
     check("transcript section present", "## Transcript" in text, True)
 
+    check("the note carries the clock time (§24)", "captured_at: 2026-08-05T"
+          in text, True)
+    check("and the end of the call", "ended_at: 2026-08-05T" in text, True)
+    check("and names the route", "via: wispr" in text, True)
+
     print("\n  re-running changes nothing:")
     again = wispr.export(wispr_home=base, inbox=inbox)
     check("nothing rewritten", again["written"], 0)
@@ -258,6 +278,80 @@ def main() -> None:
     check("the old one is gone",
           moved["removed"], ["2026-08-05-handoff-and-access.md"])
     check("only one file is left", len(list(inbox.glob("*.md"))), 1)
+
+    print("\n  the §24 backfill adds times to a note written before they existed:")
+    # The load-bearing property: it edits FRONTMATTER only. The body is what the
+    # verbatim-quote check runs against and what the content hash is computed
+    # over, so a rewrite that touched it would invalidate every stored quote in
+    # the note and re-extract the whole thing.
+    build_home(title="Handoff and Access", home=base)
+    wispr.export(wispr_home=base, inbox=inbox)
+    note = inbox / "2026-08-05-handoff-and-access.md"
+    original = note.read_text(encoding="utf-8")
+    stripped = "\n".join(
+        ln for ln in original.splitlines()
+        if not ln.startswith(("captured_at:", "ended_at:", "via:")))
+    note.write_text(stripped, encoding="utf-8")
+    before_body = stripped.split("---", 2)[2]
+
+    plan = wispr.backfill_notes(wispr_home=base, inbox=inbox, dry_run=True)
+    check("one note needs it", len(plan["files"]), 1)
+    check("a dry run writes nothing", plan["written"], 0)
+    check("and the file is untouched", note.read_text(encoding="utf-8"), stripped)
+
+    got = wispr.backfill_notes(wispr_home=base, inbox=inbox)
+    filled = note.read_text(encoding="utf-8")
+    check("one note written", got["written"], 1)
+    check("it gained the capture time", "captured_at: 2026-08-05T" in filled, True)
+    check("and the route", "via: wispr" in filled, True)
+    check("the body is byte-for-byte what it was",
+          filled.split("---", 2)[2], before_body)
+
+    check("running it again is a no-op",
+          wispr.backfill_notes(wispr_home=base, inbox=inbox)["written"], 0)
+    check("because it already has one",
+          wispr.backfill_notes(wispr_home=base, inbox=inbox)["already"], 1)
+
+    print("\n§27 — a recording you deleted does not come back:")
+    # The point: Wispr still holds the meeting, and `flow.sqlite` is opened
+    # read-only on purpose, so nothing here can mark it deleted upstream. Without
+    # an ignore list the next tick re-exports the file and the delete undoes
+    # itself within five minutes.
+    build_home(title="Handoff and Access", home=base)
+    wispr.export(wispr_home=base, inbox=inbox)
+    present = inbox / "2026-08-05-handoff-and-access.md"
+    check("the file is there to begin with", present.exists(), True)
+
+    ignored = wispr.export(wispr_home=base, inbox=inbox,
+                           ignore={f"wispr-{MEETING_ID}"})
+    check("nothing was written", ignored["written"], 0)
+    check("it is named in the report, not silently skipped",
+          ignored["ignored"], ["Handoff and Access"])
+    check("and the file it had written is taken away too", present.exists(), False)
+    check("the meeting is still counted, so the number does not lie",
+          ignored["meetings"], 1)
+
+    # A dry run has to be a dry run on this path too: it reports what it would
+    # take away and takes nothing.
+    wispr.export(wispr_home=base, inbox=inbox)
+    plan = wispr.export(wispr_home=base, inbox=inbox, dry_run=True,
+                        ignore={f"wispr-{MEETING_ID}"})
+    check("a dry run still names it", plan["ignored"], ["Handoff and Access"])
+    check("but leaves the file where it was", present.exists(), True)
+    present.unlink()
+    back = wispr.export(wispr_home=base, inbox=inbox)
+    check("and lifting the ignore brings it back", back["written"], 1)
+
+    print("\n  a meeting Wispr has since deleted is reported, never guessed at:")
+    orphan = inbox / "2026-07-30-gone.md"
+    orphan.write_text("---\ntitle: Gone\ndate: 2026-07-30\n"
+                      "id: wispr-00000000-0000-4000-8000-000000000000\n---\n\n"
+                      "Alex: I'll do it.\n", encoding="utf-8")
+    missing = wispr.backfill_notes(wispr_home=base, inbox=inbox)
+    check("named, not filled in", missing["unknown"], ["2026-07-30-gone.md"])
+    check("and its file is untouched", "captured_at" in
+          orphan.read_text(encoding="utf-8"), False)
+    orphan.unlink()
 
     print("\n  the human's own notes land in their own section:")
     build_home(title="Handoff and Access", notes=NOTES_WITH_THOUGHTS,

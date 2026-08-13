@@ -130,6 +130,42 @@ def main():
     check("and that fallback is reported",
           any("type" in p for p in tags.problems(path=custom)), True)
 
+    print("\n§26 — the project axis, and why its fallback is EMPTY:")
+    check("it is a fourth axis", list(tags.AXES),
+          ["area", "type", "priority", "project"])
+    check("the file supplies real projects", len(vocab["project"]) > 3, True)
+    check("a listed one normalises", tags.normalise("project", "LinkedIn"), "linkedin")
+    # The §21 rule, which matters more here than anywhere: a project list is the
+    # one vocabulary a human edits often, so a near miss must not snap to a value.
+    check("a near miss is not repaired",
+          tags.normalise("project", "linkedin-posts"), None)
+    check("nor is something plausible but unlisted",
+          tags.normalise("project", "website"), None)
+
+    # No built-in list of somebody's projects can be right, so a file with no
+    # `## project` section switches the axis OFF rather than tagging every card.
+    empty = TMP / "no-project.md"
+    empty.write_text("## area\n\n| `work` | x |\n", encoding="utf-8")
+    off = tags.load(path=empty)
+    check("no section means no vocabulary", list(off["project"]), [])
+    check("so every value is refused",
+          tags.normalise("project", "linkedin", off), None)
+    check("and the axis is left out of the prompt entirely, not left blank",
+          "`project`" in tags.for_prompt(off), False)
+    check("which `doctor` says out loud",
+          any("project" in p and "nothing is tagged" in p
+              for p in tags.problems(path=empty)), True)
+
+    print("\n  EVERY axis must be writable, or a backfill lies about its work:")
+    # The bug this pins, and it cost a whole backfill: `project` was added to the
+    # column list, the vocabulary, the prompt and the Notion schema — but not to
+    # `EDITABLE_FIELDS`. So `update_commitment` dropped every value **while still
+    # stamping `tagged_at`**: the run reported "35 tagged", pushed 35 empty selects
+    # to Notion, and marked every row decided so it would never be asked again.
+    # Three layers of silence over one missing string.
+    for axis in tags.AXES:
+        check(f"{axis} is writable", axis in db.EDITABLE_FIELDS, True)
+
     print("\nextraction: a bad tag costs the tag, never the commitment:")
     kept, dropped = extract.validate({"commitments": [
         {"task": "Write the P0 pricing blogs", "direction": "mine", "owner": "me",
@@ -398,7 +434,7 @@ def main():
     full = {"title": "Task", "properties": sorted(notion.SCHEMA)}
     check("and a board that has them keeps them",
           sorted(p for p in notion.TAG_PROPS.values() if p in notion.fit(props, full)),
-          ["Area", "Priority", "Type"])
+          ["Area", "Priority", "Project", "Type"])
     check("an unknown profile sends everything, which is what --dry-run produces",
           "Area" in notion.fit(props, {"title": "Task", "properties": []}), True)
 

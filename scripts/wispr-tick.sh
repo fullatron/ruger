@@ -59,7 +59,13 @@ fi
 #    Still no --prune: an automated sync must not archive anything.
 "$PY" -m pkm pull 2>&1 || printf '! pull exited %s\n' "$?"
 
-# 5. Cards that have sat in Done long enough get filed under Archive (section 18).
+# 5. Somebody else's promises move out of your column and into Dependency
+#    (section 23). Ungated like the pull: push files a new card at creation, so
+#    what reaches here is a card whose owner you corrected on the local board, or
+#    one whose create failed. One indexed SQLite read when there is nothing.
+"$PY" -m pkm depends 2>&1 || printf '! depends exited %s\n' "$?"
+
+# 6. Cards that have sat in Done long enough get filed under Archive (section 18).
 #    Ungated on purpose, like the pull: what makes a card old enough is the
 #    calendar, not whether a meeting happened. It costs one indexed SQLite read
 #    when nothing is due, and reaches Notion only when something is.
